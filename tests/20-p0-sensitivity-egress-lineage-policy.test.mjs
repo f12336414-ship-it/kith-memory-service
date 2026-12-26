@@ -386,6 +386,58 @@ test('P0.2: full cloud egress gate blocks restricted memories, proposals, delete
     await hybrid.extract(store.getEventById(owner, evPub.eventId), { store, ownerId: owner });
     assert.equal(sentPayloads.length, 1);
     assert.equal(JSON.stringify(sentPayloads).includes('合成敏感主题'), false);
+
+    // Cross-compartment shadow proposal regression:
+    // 1) LLM returning appliesTo:'global' for a ws:b:public event is reconciled to applies_to='ws:b'
+    const [evWsB] = store.appendEvents(owner, 'kith', [{
+      sourceEventId: 'eg:wsb', kind: 'chat.user', actor: 'user',
+      body: '我在 ws:b 决定采用 ClickHouse 做日志存储。', occurredAt: '2026-12-20T00:05:00Z',
+      context: { workId: 'ws:b' }, sensitivity: 'public',
+    }]);
+    store.enqueueJob(owner, 'event', evWsB.eventId, null, 'cognition_extract', now);
+    const crossExtractor = new OpenAICompatibleCognitionExtractor({
+      model: 'mock-cloud',
+      baseUrl: 'https://api.example.com/v1',
+      fetchImpl: async () => Response.json({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              items: [{
+                kind: 'decision',
+                subjectKey: 'decision:wsb_logs:global',
+                subject: 'WS_B_SHADOW_SECRET_TOPIC',
+                value: '在 ws:b 决定采用 ClickHouse 做日志存储',
+                appliesTo: 'global',
+                evidenceQuote: '我在 ws:b 决定采用 ClickHouse 做日志存储',
+                modality: 'committed',
+              }],
+            }),
+          },
+        }],
+      }),
+    });
+    const crossRun = await runPendingCognitionJobs(store, {
+      extractor: crossExtractor, mode: 'shadow', egressPolicy: cloudPolicy,
+      leaseMs: 1500, batchSize: 10, maxAttempts: 1, baseBackoffMs: 1000, maxBackoffMs: 1000,
+    });
+    assert.equal(crossRun.failed, 0);
+    const storedProp = store.db.prepare(
+      "SELECT applies_to FROM cognition_proposals WHERE owner_id = ? AND source_event_id = ? AND status = 'shadow'"
+    ).get(owner, evWsB.eventId);
+    assert.equal(storedProp.applies_to, 'ws:b', 'insertCognitionProposal must reconcile applies_to against event compartment');
+
+    // 2) Defense-in-depth for pre-existing legacy DB row where applies_to was widened to 'global'
+    insProp.run('prop_legacy_wsb', owner, evWsB.eventId, 'decision:legacy_wsb:global', 'LEGACY_WS_B_WIDENED_TOPIC', now);
+
+    const hintsWsA = loadActiveSubjectKeyHints(store, owner, 'ws:a', 30, cloudPolicy).map((h) => h.subject);
+    const hintsMain = loadActiveSubjectKeyHints(store, owner, 'main', 30, cloudPolicy).map((h) => h.subject);
+    const hintsWsB = loadActiveSubjectKeyHints(store, owner, 'ws:b', 30, cloudPolicy).map((h) => h.subject);
+    assert.equal(hintsWsA.includes('WS_B_SHADOW_SECRET_TOPIC'), false);
+    assert.equal(hintsWsA.includes('LEGACY_WS_B_WIDENED_TOPIC'), false);
+    assert.equal(hintsMain.includes('WS_B_SHADOW_SECRET_TOPIC'), false);
+    assert.equal(hintsMain.includes('LEGACY_WS_B_WIDENED_TOPIC'), false);
+    assert.equal(hintsWsB.includes('WS_B_SHADOW_SECRET_TOPIC'), true);
+    assert.equal(hintsWsB.includes('合成公开主题'), true);
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });

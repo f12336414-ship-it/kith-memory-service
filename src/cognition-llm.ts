@@ -21,6 +21,7 @@ import {
   type MemoryExtractorContext,
   RuleBasedMemoryExtractor,
 } from './extractor.js';
+import { deriveClaimAccess, normalizeCompartment, reconcileClaimAccess } from './sensitivity.js';
 import type { EventRecord } from './types.js';
 
 const VALID_COGNITION_KINDS = new Set<MemoryCandidateKind>(['fact', 'preference', 'decision', 'viewpoint', 'goal']);
@@ -102,9 +103,15 @@ export class OpenAICompatibleCognitionExtractor implements MemoryExtractorAdapte
         const rawKind = String(r.kind ?? '');
         if (!['rule', 'schedule', 'decision', 'preference', 'fact', 'viewpoint', 'goal'].includes(rawKind)) continue;
         if (typeof r.subjectKey !== 'string' || typeof r.subject !== 'string' || typeof r.value !== 'string') continue;
-        const appliesTo = typeof r.appliesTo === 'string' && r.appliesTo.trim()
+        const rawAppliesTo = typeof r.appliesTo === 'string' && r.appliesTo.trim()
           ? r.appliesTo.trim()
           : (event.context?.workId && event.context.workId !== 'main' ? event.context.workId : 'global');
+        const reconciled = reconcileClaimAccess(
+          deriveClaimAccess([{ sensitivity: event.sensitivity, compartment: normalizeCompartment(event.context?.workId) }]),
+          rawAppliesTo,
+          event.sensitivity
+        );
+        const appliesTo = reconciled.appliesTo;
         const modality = typeof r.modality === 'string' && VALID_MODALITIES.has(r.modality)
           ? (r.modality as CognitionMetadata['modality'])
           : undefined;
@@ -130,6 +137,7 @@ export class OpenAICompatibleCognitionExtractor implements MemoryExtractorAdapte
           subject,
           value,
           appliesTo,
+          sensitivity: reconciled.sensitivity,
           basis: 'model_inferred',
           generatorVersion: this.version,
           validFrom: event.occurredAt,

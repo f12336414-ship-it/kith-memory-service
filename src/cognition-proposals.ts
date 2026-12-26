@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ExtractedMemoryCandidate } from './cognition-types.js';
+import { deriveClaimAccess, normalizeCompartment, reconcileClaimAccess } from './sensitivity.js';
 import type { MemoryCoreStore } from './store.js';
 import type { EventRecord, MemoryBasis } from './types.js';
 
@@ -44,12 +45,17 @@ export function insertCognitionProposal(
   nowIso: string
 ): string {
   const proposalId = `prop_${randomUUID()}`;
+  const derived = deriveClaimAccess([{
+    sensitivity: event.sensitivity,
+    compartment: normalizeCompartment(event.context?.workId),
+  }]);
+  const reconciled = reconcileClaimAccess(derived, cand.appliesTo, cand.sensitivity);
   store.db.prepare(
     `INSERT INTO cognition_proposals (proposal_id, owner_id, source_event_id, kind, subject_key, subject, value, applies_to, basis, generator_version, status, reason, conflict_memory_id, metadata_json, recorded_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     proposalId, ownerId, event.eventId, cand.kind, cand.subjectKey, cand.subject, cand.value,
-    cand.appliesTo, cand.basis, cand.generatorVersion, status, reason, conflictMemoryId,
+    reconciled.appliesTo, cand.basis, cand.generatorVersion, status, reason, conflictMemoryId,
     cand.metadata ? JSON.stringify(cand.metadata) : null, nowIso
   );
   const action = status === 'shadow_conflict'

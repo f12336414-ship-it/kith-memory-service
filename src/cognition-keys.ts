@@ -106,7 +106,9 @@ function memoryEvidencePassesEgress(
   store: MemoryCoreStore,
   ownerId: string,
   sourceEventIdsJson: unknown,
-  policy: EngineEgressPolicy
+  policy: EngineEgressPolicy,
+  scope: string | null,
+  enforceScope: boolean
 ): boolean {
   if (typeof sourceEventIdsJson !== 'string' || !sourceEventIdsJson.trim()) return true;
   let ids: unknown;
@@ -119,8 +121,12 @@ function memoryEvidencePassesEgress(
     if (typeof id !== 'string' || !id) return false;
     const ev = evStmt.get(ownerId, id) as { deleted_at: string | null; sensitivity: string; work_id: string | null } | undefined;
     if (!ev || ev.deleted_at !== null) return false;
+    const evSens = normalizeSensitivity(ev.sensitivity);
+    const evComp = normalizeCompartment(ev.work_id);
+    if (enforceScope && evComp !== null && evComp !== scope) return false;
+    if (scope !== null && evComp === null && evSens !== 'public') return false;
     const dec = evaluateEgress(policy, {
-      sensitivity: normalizeSensitivity(ev.sensitivity),
+      sensitivity: evSens,
       scope: ev.work_id ?? 'global',
       deleted: false,
     });
@@ -139,6 +145,7 @@ export function loadActiveSubjectKeyHints(
   const cap = Math.max(1, Math.min(100, limit));
   const scanCap = Math.min(300, cap * 4);
   const scope = normalizeCompartment(appliesTo);
+  const enforceScope = scope !== null || appliesTo !== undefined || egressPolicy?.trustZone === 'cloud';
   const allowedSens = egressPolicy ? (normalizeSensitivityList(egressPolicy.allowedSensitivities) ?? []) : null;
   if (allowedSens && allowedSens.length === 0) return [];
 
@@ -148,9 +155,7 @@ export function loadActiveSubjectKeyHints(
 
   const memScopeSql = scope
     ? "AND (applies_to = ? OR (applies_to IN ('global', 'main') AND sensitivity = 'public'))"
-    : (appliesTo !== undefined || egressPolicy?.trustZone === 'cloud'
-      ? "AND applies_to IN ('global', 'main')"
-      : '');
+    : (enforceScope ? "AND applies_to IN ('global', 'main')" : '');
   const scopeParams = scope ? [scope] : [];
 
   const memRows = store.db.prepare(
@@ -159,11 +164,11 @@ export function loadActiveSubjectKeyHints(
      ORDER BY seq DESC LIMIT ?`
   ).all(ownerId, ...scopeParams, ...sensParams, scanCap) as Array<Record<string, unknown>>;
 
+  const nullWorkSql = "(c.work_id IS NULL OR c.work_id IN ('', 'main', 'global'))";
   const propScopeSql = scope
-    ? "AND (p.applies_to = ? OR (p.applies_to IN ('global', 'main') AND e.sensitivity = 'public'))"
-    : (appliesTo !== undefined || egressPolicy?.trustZone === 'cloud'
-      ? "AND p.applies_to IN ('global', 'main')"
-      : '');
+    ? `AND (p.applies_to = ? OR (p.applies_to IN ('global', 'main') AND e.sensitivity = 'public')) AND (c.work_id = ? OR (${nullWorkSql} AND e.sensitivity = 'public'))`
+    : (enforceScope ? `AND p.applies_to IN ('global', 'main') AND ${nullWorkSql}` : '');
+  const propScopeParams = scope ? [scope, scope] : [];
 
   const propRows = store.db.prepare(
     `SELECT p.subject_key, p.kind, p.subject, p.applies_to, e.sensitivity AS event_sensitivity, c.work_id AS event_work_id
@@ -172,7 +177,7 @@ export function loadActiveSubjectKeyHints(
      LEFT JOIN event_context c ON c.event_id = e.event_id
      WHERE p.owner_id = ? AND p.status = 'shadow' AND e.deleted_at IS NULL ${propScopeSql} ${propSensSql}
      ORDER BY p.recorded_at DESC LIMIT ?`
-  ).all(ownerId, ...scopeParams, ...sensParams, scanCap) as Array<Record<string, unknown>>;
+  ).all(ownerId, ...propScopeParams, ...sensParams, scanCap) as Array<Record<string, unknown>>;
 
   const out: ActiveKeyHint[] = [];
   const seen = new Set<string>();
@@ -192,12 +197,15 @@ export function loadActiveSubjectKeyHints(
   for (const r of memRows) {
     if (out.length >= cap) break;
     const sens = normalizeSensitivity(r.sensitivity);
-    if (egressPolicy && !memoryEvidencePassesEgress(store, ownerId, r.source_event_ids_json, egressPolicy)) continue;
+    if (egressPolicy && !memoryEvidencePassesEgress(store, ownerId, r.source_event_ids_json, egressPolicy, scope, enforceScope)) continue;
     push(r, sens);
   }
   for (const r of propRows) {
     if (out.length >= cap) break;
     const sens = normalizeSensitivity(r.event_sensitivity);
+    const evComp = normalizeCompartment(typeof r.event_work_id === 'string' ? r.event_work_id : null);
+    if (enforceScope && evComp !== null && evComp !== scope) continue;
+    if (scope !== null && evComp === null && sens !== 'public') continue;
     const evScope = typeof r.event_work_id === 'string' && r.event_work_id ? r.event_work_id : String(r.applies_to);
     if (egressPolicy && !evaluateEgress(egressPolicy, { sensitivity: sens, scope: evScope, deleted: false }).allowed) continue;
     push(r, sens);
