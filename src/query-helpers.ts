@@ -89,30 +89,6 @@ export interface ReflectResponse {
   sidecarLatencyMs?: number;
 }
 
-export function canReadWork(auth: AuthContext, scope: string | undefined | null): boolean {
-  if (auth.restrictedNoPrivate) return false;
-  if (auth.role === 'supervisor-reader' || auth.role === 'admin' || auth.role === 'mutator') return true;
-  if (!scope || scope === 'main') return false;
-  return scope === 'global' || Boolean(auth.workId && scope === auth.workId);
-}
-
-export function canReadEvent(auth: AuthContext, eventId: string, workId: string | undefined | null): boolean {
-  return !auth.restrictedNoPrivate && (Boolean(auth.grantedEventIds?.includes(eventId)) || canReadWork(auth, workId));
-}
-
-export function canReadArtifact(auth: AuthContext, artifactId: string, ownerId: string, store: MemoryCoreStore): boolean {
-  if (auth.restrictedNoPrivate) return false;
-  if (auth.role === 'supervisor-reader' || auth.role === 'admin' || auth.role === 'mutator') return true;
-  if (auth.grantedArtifactIds?.includes(artifactId)) return true;
-  const linked = store.db.prepare(
-    `SELECT e.event_id, c.work_id FROM relations r
-     JOIN events e ON r.from_kind = 'event' AND e.event_id = r.from_id AND e.deleted_at IS NULL
-     LEFT JOIN event_context c ON c.event_id = e.event_id
-     WHERE r.owner_id = ? AND r.to_kind = 'artifact' AND r.to_id = ?`
-  ).all(ownerId, artifactId) as Array<{ event_id: string; work_id: string | null }>;
-  return linked.some((l) => canReadEvent(auth, l.event_id, l.work_id));
-}
-
 export function memoryToItem(m: MemoryRecord, source: RecallItem['source']): RecallItem {
   return {
     targetKind: 'memory', id: m.memoryId, revision: m.revision, kind: m.kind,
@@ -159,6 +135,7 @@ export function computeTimelineFilterHash(
 ): string {
   return sha256Hex(stableStringify({
     ownerId: auth.ownerId, role: auth.role, workId: auth.workId ?? null,
+    allowedSensitivities: auth.allowedSensitivities ?? null,
     workHint: req.workHint ?? null, conversationId: req.conversationId ?? null,
     fromIso: req.fromIso ?? null, toIso: req.toIso ?? null,
     order, includePlaybookHistory: allowPlaybooks,

@@ -1,11 +1,10 @@
 import path from 'node:path';
 import { exportArchive, exportTombstoneLog, importArchive, verifyArchive } from './archive.js';
 import { AuthStore } from './auth-store.js';
+import { parseSensitivitiesCsv } from './cognition-keys.js';
 import { consolidateOwnerMemory } from './cognition-synthesis.js';
 import { RuleBasedMemoryExtractor } from './extractor.js';
 import { MemoryJobWorker } from './job-worker.js';
-import { importKithWorkspace } from './kith-importer.js';
-import { verifyKithMigration } from './kith-verify.js';
 import { MemoryQueryEngine } from './query.js';
 import { MemoryCoreStore } from './store.js';
 import type { EntityKind, Role } from './types.js';
@@ -15,7 +14,14 @@ function flagValue(args: string[], name: string): string | undefined {
   return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
 }
 
-const VALID_ROLES: readonly Role[] = ['sync-writer', 'supervisor-reader', 'work-scoped-reader', 'mutator', 'admin'];
+const VALID_ROLES: readonly Role[] = [
+  'sync-writer',
+  'supervisor-reader',
+  'work-scoped-reader',
+  'harness-client',
+  'mutator',
+  'admin',
+];
 
 async function main(): Promise<void> {
   const [, , cmd, ...args] = process.argv;
@@ -57,18 +63,6 @@ async function main(): Promise<void> {
     console.log(JSON.stringify(res, null, 2));
     return;
   }
-  if (cmd === 'import-kith' && args[0] && args[1]) {
-    const ownerId = flagValue(args, '--owner') ?? 'owner_default';
-    const sourceId = flagValue(args, '--source') ?? 'kith_local';
-    const store = new MemoryCoreStore(args[1]);
-    try {
-      const res = await importKithWorkspace({ kithWorkspaceDir: args[0], memoryStore: store, ownerId, sourceId });
-      console.log(JSON.stringify(res, null, 2));
-    } finally {
-      store.close();
-    }
-    return;
-  }
   if (cmd === 'extract' && args[0]) {
     const ownerId = flagValue(args, '--owner') ?? 'owner_default';
     const store = new MemoryCoreStore(args[0]);
@@ -102,19 +96,6 @@ async function main(): Promise<void> {
     }
     return;
   }
-  if (cmd === 'verify-kith' && args[0] && args[1]) {
-    const ownerId = flagValue(args, '--owner') ?? 'owner_default';
-    const sourceId = flagValue(args, '--source') ?? 'kith_local';
-    const store = new MemoryCoreStore(args[1]);
-    try {
-      const res = await verifyKithMigration({ kithWorkspaceDir: args[0], memoryStore: store, ownerId, sourceId });
-      console.log(JSON.stringify(res, null, 2));
-      process.exitCode = res.ok ? 0 : 1;
-    } finally {
-      store.close();
-    }
-    return;
-  }
   if (cmd === 'token-issue' && args[0] && args[1] && args[2]) {
     const role = args[2] as Role;
     if (!VALID_ROLES.includes(role)) {
@@ -122,6 +103,7 @@ async function main(): Promise<void> {
       process.exitCode = 1;
       return;
     }
+    const allowedSensitivities = parseSensitivitiesCsv(flagValue(args, '--allowed-sensitivities'));
     const authStore = new AuthStore(flagValue(args, '--tokens-file') ?? path.join(args[0], 'tokens.json'));
     const issued = authStore.issueToken({
       ownerId: args[1],
@@ -129,6 +111,7 @@ async function main(): Promise<void> {
       workId: flagValue(args, '--work-id'),
       sourceId: flagValue(args, '--source-id'),
       restrictedNoPrivate: args.includes('--restricted'),
+      ...(allowedSensitivities ? { allowedSensitivities } : {}),
     }, flagValue(args, '--label'));
     console.log(JSON.stringify(issued, null, 2));
     return;
@@ -158,7 +141,7 @@ async function main(): Promise<void> {
     }
     return;
   }
-  console.error('Usage: cli.js <verify|export|export-tombstones|import|import-kith|extract|consolidate|verify-kith|token-issue|query|trace> ...');
+  console.error('Usage: cli.js <verify|export|export-tombstones|import|extract|consolidate|token-issue|query|trace> ...');
   process.exitCode = 1;
 }
 

@@ -1,8 +1,14 @@
+import {
+  McpParamError, optBool, optEnum, optNumber, optString,
+  parseRecordEventsInput, reqEnum, reqInt, reqString, reqStringArray,
+} from './mcp-params.js';
 import { clampSidecarBudgetMs, DEFAULT_RECALL_SIDECAR_BUDGET_MS, runSidecarWithBudget } from './query-helpers.js';
 import type { MemoryQueryEngine } from './query.js';
 import type { SidecarCallStatus, SidecarEngineAdapter, SidecarTelemetryTracker } from './sidecar.js';
 import type { MemoryCoreStore } from './store.js';
 import type { AuthContext, ForgetResult, SidecarCandidate } from './types.js';
+
+export { McpParamError };
 
 export interface McpToolDef {
   name: string;
@@ -12,59 +18,20 @@ export interface McpToolDef {
   run: (args: Record<string, unknown>, auth: AuthContext) => unknown | Promise<unknown>;
 }
 
-export class McpParamError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'McpParamError';
-  }
-}
-
-function reqString(args: Record<string, unknown>, key: string): string {
-  const val = args[key];
-  if (typeof val !== 'string' || val.length === 0) throw new McpParamError(`Parameter "${key}" must be a non-empty string`);
-  return val;
-}
-function optString(args: Record<string, unknown>, key: string): string | undefined {
-  const val = args[key];
-  if (val === undefined) return undefined;
-  if (typeof val !== 'string') throw new McpParamError(`Parameter "${key}" must be a string`);
-  return val;
-}
-function reqInt(args: Record<string, unknown>, key: string): number {
-  const val = args[key];
-  if (typeof val !== 'number' || !Number.isInteger(val) || val < 1) throw new McpParamError(`Parameter "${key}" must be a positive integer`);
-  return val;
-}
-function optNumber(args: Record<string, unknown>, key: string): number | undefined {
-  const val = args[key];
-  if (val === undefined) return undefined;
-  if (typeof val !== 'number' || !Number.isFinite(val)) throw new McpParamError(`Parameter "${key}" must be a finite number`);
-  return val;
-}
-function optBool(args: Record<string, unknown>, key: string): boolean | undefined {
-  const val = args[key];
-  if (val === undefined) return undefined;
-  if (typeof val !== 'boolean') throw new McpParamError(`Parameter "${key}" must be a boolean`);
-  return val;
-}
-function reqEnum<T extends string>(args: Record<string, unknown>, key: string, allowed: readonly T[]): T {
-  const val = reqString(args, key);
-  if (!allowed.includes(val as T)) throw new McpParamError(`Parameter "${key}" must be one of: ${allowed.join(', ')}`);
-  return val as T;
-}
-function optEnum<T extends string>(args: Record<string, unknown>, key: string, allowed: readonly T[]): T | undefined {
-  const val = optString(args, key);
-  if (val === undefined) return undefined;
-  if (!allowed.includes(val as T)) throw new McpParamError(`Parameter "${key}" must be one of: ${allowed.join(', ')}`);
-  return val as T;
-}
-function reqStringArray(args: Record<string, unknown>, key: string): string[] {
-  const val = args[key];
-  if (!Array.isArray(val) || !val.every((v) => typeof v === 'string' && v.length > 0)) {
-    throw new McpParamError(`Parameter "${key}" must be an array of non-empty strings`);
-  }
-  return val as string[];
-}
+const SINGLE_EVENT_PROPS = {
+  body: { type: 'string' },
+  actor: { type: 'string' },
+  kind: { type: 'string' },
+  source_event_id: { type: 'string' },
+  occurred_at: { type: 'string' },
+  conversation_id: { type: 'string' },
+  turn_id: { type: 'string' },
+  work_id: { type: 'string' },
+  origin_scope: { type: 'string' },
+  sensitivity: { type: 'string', enum: ['public', 'work', 'private', 'sensitive'] },
+  metadata: { type: 'object' },
+  extensions: { type: 'object' },
+};
 
 export function buildMcpTools(opts: {
   store: MemoryCoreStore;
@@ -78,7 +45,7 @@ export function buildMcpTools(opts: {
     {
       name: 'memory_recall',
       description: 'Search authorized long-term memories and evidence with bitemporal filtering and lag tail merge.',
-      roles: ['supervisor-reader', 'work-scoped-reader', 'mutator', 'admin'],
+      roles: ['supervisor-reader', 'work-scoped-reader', 'harness-client', 'mutator', 'admin'],
       inputSchema: {
         type: 'object',
         required: ['query'],
@@ -127,7 +94,7 @@ export function buildMcpTools(opts: {
     {
       name: 'memory_timeline',
       description: 'Browse authorized events by occurred_at timeline order with snapshot-bound cursor pagination.',
-      roles: ['supervisor-reader', 'work-scoped-reader', 'mutator', 'admin'],
+      roles: ['supervisor-reader', 'work-scoped-reader', 'harness-client', 'mutator', 'admin'],
       inputSchema: {
         type: 'object',
         properties: {
@@ -150,7 +117,7 @@ export function buildMcpTools(opts: {
     {
       name: 'memory_source',
       description: 'Read authorized verbatim event, memory, or artifact metadata.',
-      roles: ['supervisor-reader', 'work-scoped-reader', 'mutator', 'admin'],
+      roles: ['supervisor-reader', 'work-scoped-reader', 'harness-client', 'mutator', 'admin'],
       inputSchema: {
         type: 'object',
         required: ['target_kind', 'target_id'],
@@ -169,7 +136,7 @@ export function buildMcpTools(opts: {
     {
       name: 'memory_reflect',
       description: 'Synthesize cited reflection from authorized canonical evidence (model_inferred, never persisted).',
-      roles: ['supervisor-reader', 'mutator', 'admin'],
+      roles: ['supervisor-reader', 'harness-client', 'mutator', 'admin'],
       inputSchema: {
         type: 'object',
         required: ['query'],
@@ -191,9 +158,30 @@ export function buildMcpTools(opts: {
       }, auth, sidecar, sidecarTelemetry),
     },
     {
+      name: 'memory_record_event',
+      description: 'Record one or more conversation turns, answers, decisions, or work events into canonical long-term memory (single event via body or batch via events).',
+      roles: ['harness-client', 'sync-writer', 'mutator', 'admin'],
+      inputSchema: {
+        type: 'object',
+        properties: {
+          ...SINGLE_EVENT_PROPS,
+          events: {
+            type: 'array',
+            items: { type: 'object', required: ['body'], properties: SINGLE_EVENT_PROPS },
+          },
+        },
+      },
+      run: (args, auth) => {
+        const events = parseRecordEventsInput(args, auth);
+        const sourceId = auth.sourceId ?? 'mcp_client';
+        const results = store.appendEvents(auth.ownerId, sourceId, events);
+        return { ok: true, sourceId, committedSeq: store.currentSeq(auth.ownerId), results };
+      },
+    },
+    {
       name: 'memory_correct',
       description: 'Create a new revision superseding an existing memory.',
-      roles: ['mutator', 'admin'],
+      roles: ['harness-client', 'mutator', 'admin'],
       inputSchema: {
         type: 'object',
         required: ['memory_id', 'expected_revision', 'value', 'source_event_ids'],

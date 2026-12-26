@@ -1,5 +1,6 @@
 import { extractTopicTokens, hasTopicOverlap } from './directives.js';
-import { canReadEvent, canReadWork, eventToItem, isPlaybookKind } from './query-helpers.js';
+import { canReadEventRecord, canReadMemoryRecord, isPrivilegedReader } from './query-access.js';
+import { eventToItem, isPlaybookKind } from './query-helpers.js';
 import { mapEventRow, mapMemoryRow, type MemoryCoreStore } from './store.js';
 import { matchesExactQueryTerms } from './tokenizer.js';
 import type { AuthContext, EventRecord, MemoryRecord, RecallItem, RecallRequest } from './types.js';
@@ -7,8 +8,11 @@ import type { AuthContext, EventRecord, MemoryRecord, RecallItem, RecallRequest 
 const MAX_FTS_BATCHES = 10;
 const MAX_FTS_SCAN_ROWS = 2000;
 
-function isPrivilegedReader(auth: AuthContext): boolean {
-  return auth.role === 'supervisor-reader' || auth.role === 'admin' || auth.role === 'mutator';
+function buildSensitivityClause(auth: AuthContext, col: string): { sql: string; params: string[] } {
+  const allowed = [...new Set(auth.allowedSensitivities ?? [])];
+  if (allowed.length === 0) return { sql: '', params: [] };
+  const placeholders = allowed.map(() => '?').join(', ');
+  return { sql: `AND ${col} IN (${placeholders})`, params: allowed };
 }
 
 export function matchesMemoryTemporal(m: MemoryRecord, req: RecallRequest): boolean {
@@ -115,9 +119,10 @@ export function searchAuthorizedFtsMemories(
     clauses.push("m.status = 'active'", 'm.recorded_to IS NULL');
   }
   const scope = buildMemoryScopeClause(auth, workHint);
+  const sens = buildSensitivityClause(auth, 'm.sensitivity');
   const sql = `SELECT m.* FROM memories_fts f
     JOIN memories m ON m.memory_id = f.memory_id AND m.revision = f.revision
-    WHERE ${clauses.join(' AND ')} ${scope.sql}
+    WHERE ${clauses.join(' AND ')} ${scope.sql} ${sens.sql}
     ORDER BY bm25(memories_fts) LIMIT ? OFFSET ?`;
 
   try {
@@ -126,11 +131,11 @@ export function searchAuthorizedFtsMemories(
     const collected: MemoryRecord[] = [];
     const bestById = new Map<string, MemoryRecord>();
     for (let batch = 0, offset = 0; batch < MAX_FTS_BATCHES && offset < MAX_FTS_SCAN_ROWS; batch += 1, offset += batchSize) {
-      const rows = stmt.all(...baseParams, ...scope.params, batchSize, offset) as Array<Record<string, unknown>>;
+      const rows = stmt.all(...baseParams, ...scope.params, ...sens.params, batchSize, offset) as Array<Record<string, unknown>>;
       if (rows.length === 0) break;
       for (const row of rows) {
         const m = mapMemoryRow(row);
-        if (!matchesMemoryTemporal(m, req) || !canReadWork(auth, m.appliesTo) || !scopeMatchesHint(m.appliesTo)) continue;
+        if (!matchesMemoryTemporal(m, req) || !canReadMemoryRecord(auth, m) || !scopeMatchesHint(m.appliesTo)) continue;
         if (!matchesExactQueryTerms(`${m.subject} ${m.value}`, req.query)) continue;
         if (dedupByKnownAt) {
           const prev = bestById.get(m.memoryId);
@@ -182,25 +187,26 @@ export function searchAuthorizedFtsEvents(
     baseParams.push(req.knownAt);
   }
   const scope = buildEventScopeClause(auth, workHint);
+  const sens = buildSensitivityClause(auth, 'e.sensitivity');
   const sql = `SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id,
       c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt
     FROM events_fts f
     JOIN events e ON e.event_id = f.event_id
     LEFT JOIN event_context c ON c.event_id = e.event_id
-    WHERE ${clauses.join(' AND ')} ${scope.sql}
+    WHERE ${clauses.join(' AND ')} ${scope.sql} ${sens.sql}
     ORDER BY bm25(events_fts) LIMIT ? OFFSET ?`;
 
   try {
     const stmt = store.db.prepare(sql);
     const collected: EventRecord[] = [];
     for (let batch = 0, offset = 0; batch < MAX_FTS_BATCHES && offset < MAX_FTS_SCAN_ROWS; batch += 1, offset += batchSize) {
-      const rows = stmt.all(...baseParams, ...scope.params, batchSize, offset) as Array<Record<string, unknown>>;
+      const rows = stmt.all(...baseParams, ...scope.params, ...sens.params, batchSize, offset) as Array<Record<string, unknown>>;
       if (rows.length === 0) break;
       for (const row of rows) {
         const ev = mapEventRow(row);
         if (ev.deletedAt || !ev.body || (!allowPlaybooks && isPlaybookKind(ev.kind))) continue;
         if ((req.asOf && ev.occurredAt > req.asOf) || (req.knownAt && ev.recordedAt > req.knownAt)) continue;
-        if (!canReadEvent(auth, ev.eventId, ev.context?.workId)) continue;
+        if (!canReadEventRecord(auth, ev)) continue;
         if (workHint && ev.context?.workId !== workHint && !auth.grantedEventIds?.includes(ev.eventId)) continue;
         if (!matchesExactQueryTerms(ev.body, req.query)) continue;
         collected.push(ev);
@@ -236,7 +242,7 @@ export function collectUnextractedTailFromStore(
   const seenTopicSets: Array<{ scope: string; tokens: Set<string> }> = [];
   for (const row of dirRows) {
     const ev = mapEventRow(row);
-    if (!canReadEvent(auth, ev.eventId, ev.context?.workId)) continue;
+    if (!canReadEventRecord(auth, ev)) continue;
     if (workHint && ev.context?.workId && ev.context.workId !== workHint && ev.context.workId !== 'global') continue;
     const scope = ev.context?.workId ?? 'global';
     const tokens = extractTopicTokens(ev.body ?? '');
@@ -249,7 +255,7 @@ export function collectUnextractedTailFromStore(
   let chatAdded = 0;
   for (const row of chatRows) {
     const ev = mapEventRow(row);
-    if (!canReadEvent(auth, ev.eventId, ev.context?.workId)) continue;
+    if (!canReadEventRecord(auth, ev)) continue;
     if (workHint && ev.context?.workId && ev.context.workId !== workHint && ev.context.workId !== 'global') continue;
     recentUnextractedEvents.push(eventToItem(ev, 'unextracted_recency'));
     if (++chatAdded >= 4) break;

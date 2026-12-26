@@ -98,7 +98,7 @@ export async function handleAuxiliaryRoute(
   if (method === 'GET' && p === '/v1/identities') {
     if (
       auth.restrictedNoPrivate ||
-      (auth.role !== 'supervisor-reader' && auth.role !== 'work-scoped-reader' && auth.role !== 'mutator' && auth.role !== 'admin')
+      (auth.role !== 'supervisor-reader' && auth.role !== 'work-scoped-reader' && auth.role !== 'harness-client' && auth.role !== 'mutator' && auth.role !== 'admin')
     ) {
       throw new MemoryError('FORBIDDEN', 'Reader role required', 403);
     }
@@ -113,8 +113,8 @@ export async function handleAuxiliaryRoute(
   }
 
   if (method === 'POST' && p === '/v1/identities') {
-    if (auth.role !== 'sync-writer' && auth.role !== 'admin') {
-      throw new MemoryError('FORBIDDEN', 'sync-writer or admin required', 403);
+    if (auth.role !== 'sync-writer' && auth.role !== 'harness-client' && auth.role !== 'admin') {
+      throw new MemoryError('FORBIDDEN', 'sync-writer, harness-client, or admin required', 403);
     }
     const body = await readJsonBody(req);
     const identity = store.upsertIdentity(auth.ownerId, body as unknown as IdentityInput);
@@ -156,9 +156,9 @@ export async function handleAuxiliaryRoute(
   if (method === 'GET' && p === '/v1/digests') {
     if (
       auth.restrictedNoPrivate ||
-      (auth.role !== 'supervisor-reader' && auth.role !== 'mutator' && auth.role !== 'admin')
+      (auth.role !== 'supervisor-reader' && auth.role !== 'harness-client' && auth.role !== 'mutator' && auth.role !== 'admin')
     ) {
-      throw new MemoryError('FORBIDDEN', 'supervisor-reader, mutator, or admin required', 403);
+      throw new MemoryError('FORBIDDEN', 'supervisor-reader, harness-client, mutator, or admin required', 403);
     }
     if (!onListDigests) {
       throw new MemoryError('DIGESTS_DISABLED', 'Digests handler not configured', 400);

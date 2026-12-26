@@ -137,9 +137,14 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
       }
 
       if (method === 'POST' && p === '/v1/sync/events') {
-        if (auth.role !== 'sync-writer' && auth.role !== 'admin') throw new MemoryError('FORBIDDEN', 'sync-writer required', 403);
+        if (auth.role !== 'sync-writer' && auth.role !== 'harness-client' && auth.role !== 'admin') {
+          throw new MemoryError('FORBIDDEN', 'sync-writer or harness-client required', 403);
+        }
         const body = await readJsonBody(req);
-        const sourceId = typeof body.sourceId === 'string' && body.sourceId.length > 0 ? body.sourceId : (auth.sourceId ?? 'default');
+        const requestedSourceId = typeof body.sourceId === 'string' && body.sourceId.length > 0 ? body.sourceId : undefined;
+        const sourceId = auth.role === 'harness-client' && auth.sourceId
+          ? auth.sourceId
+          : (requestedSourceId ?? auth.sourceId ?? 'default');
         if (body.artifacts !== undefined && !Array.isArray(body.artifacts)) throw new MemoryError('INVALID_PARAM', 'Parameter "artifacts" must be an array', 400);
         if (body.events !== undefined && !Array.isArray(body.events)) throw new MemoryError('INVALID_PARAM', 'Parameter "events" must be an array', 400);
         const artifacts = ((body.artifacts ?? []) as unknown[]).map((a, idx) => {
@@ -178,7 +183,7 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
         const id = rpc.id ?? null;
         const rpcMethod = String(rpc.method ?? '');
         if (rpcMethod === 'initialize') {
-          sendJson(res, 200, { jsonrpc: '2.0', id, result: { protocolVersion: '2025-11-25', serverInfo: { name: 'kith-memory-service', version: '0.1.0' }, capabilities: { tools: {} } } });
+          sendJson(res, 200, { jsonrpc: '2.0', id, result: { protocolVersion: '2025-11-25', serverInfo: { name: 'kith-memory-service', version: '1.0.0' }, capabilities: { tools: {} } } });
           return;
         }
         if (rpcMethod === 'tools/list') {

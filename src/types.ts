@@ -2,7 +2,7 @@ export type ArtifactCategory = 'user_attachment' | 'deliverable' | 'ephemeral_ui
 export type MemoryStatus = 'active' | 'superseded' | 'withdrawn';
 export type MemoryBasis = 'user_explicit' | 'verified_receipt' | 'model_inferred';
 export type EngineStatus = 'ok' | 'lagging' | 'quarantined' | 'offline';
-export type Role = 'sync-writer' | 'supervisor-reader' | 'work-scoped-reader' | 'mutator' | 'admin';
+export type Role = 'sync-writer' | 'supervisor-reader' | 'work-scoped-reader' | 'harness-client' | 'mutator' | 'admin';
 export type EntityKind = 'event' | 'memory' | 'artifact' | 'identity';
 export type Sensitivity = 'public' | 'work' | 'private' | 'sensitive';
 export const SENSITIVITY_LEVELS: ReadonlySet<string> = new Set<Sensitivity>(['public', 'work', 'private', 'sensitive']);
@@ -45,6 +45,7 @@ export interface AuthContext {
   grantedEventIds?: string[];
   grantedArtifactIds?: string[];
   restrictedNoPrivate?: boolean;
+  allowedSensitivities?: Sensitivity[];
 }
 
 export interface EventContext {

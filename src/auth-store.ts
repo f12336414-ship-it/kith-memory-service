@@ -90,6 +90,7 @@ export class AuthStore {
       ...(auth.restrictedNoPrivate ? { restrictedNoPrivate: true } : {}),
       ...(auth.grantedEventIds?.length ? { grantedEventIds: [...auth.grantedEventIds] } : {}),
       ...(auth.grantedArtifactIds?.length ? { grantedArtifactIds: [...auth.grantedArtifactIds] } : {}),
+      ...(auth.allowedSensitivities?.length ? { allowedSensitivities: [...auth.allowedSensitivities] } : {}),
     };
     const record: StoredTokenRecord = {
       id,

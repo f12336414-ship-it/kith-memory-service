@@ -1,8 +1,9 @@
 import { constraintConflictsWithStatement, listApplicableActiveConstraints } from './constraints.js';
 import { directiveConflictsWithMemory, extractTopicTokens, hasTopicOverlap, isPermissiveStatement, isRestrictiveDirective, scopesCompatible } from './directives.js';
 import { collectUnextractedTailFromStore, matchesMemoryTemporal, searchAuthorizedFtsEvents, searchAuthorizedFtsMemories } from './query-fts.js';
+import { canReadArtifact, canReadEventRecord, canReadMemoryRecord } from './query-access.js';
 import {
-  applyBudget, canReadArtifact, canReadEvent, canReadWork,
+  applyBudget,
   clampSidecarBudgetMs, computeTimelineFilterHash, constraintToItem, decodeTimelineCursor, dedupRecallItems,
   DEFAULT_REFLECT_SIDECAR_BUDGET_MS, effectiveMemorySeq, encodeTimelineCursor,
   eventToItem, isPlaybookKind, lifecycleStatusForKind, memoryToItem, passesSidecarGate,
@@ -80,10 +81,10 @@ export class MemoryQueryEngine {
       for (const cand of sidecarCandidates.filter(passesSidecarGate).sort((a, b) => sidecarRankScore(b) - sidecarRankScore(a))) {
         if (cand.targetKind === 'memory') {
           const m = this.store.getMemoryById(ownerId, cand.targetId, cand.revision);
-          if (m && matchesMemoryTemporal(m, req) && canReadWork(auth, m.appliesTo) && scopeMatchesHint(m.appliesTo)) push(memoryToItem(m, 'sidecar'), m);
+          if (m && matchesMemoryTemporal(m, req) && canReadMemoryRecord(auth, m) && scopeMatchesHint(m.appliesTo)) push(memoryToItem(m, 'sidecar'), m);
         } else {
           const ev = this.store.getEventById(ownerId, cand.targetId);
-          if (ev && !ev.deletedAt && ev.body && (!req.asOf || ev.occurredAt <= req.asOf) && (!req.knownAt || ev.recordedAt <= req.knownAt) && (allowPlaybooks || !isPlaybookKind(ev.kind)) && canReadEvent(auth, ev.eventId, ev.context?.workId) && (!workHint || ev.context?.workId === workHint || auth.grantedEventIds?.includes(ev.eventId))) {
+          if (ev && !ev.deletedAt && ev.body && (!req.asOf || ev.occurredAt <= req.asOf) && (!req.knownAt || ev.recordedAt <= req.knownAt) && (allowPlaybooks || !isPlaybookKind(ev.kind)) && canReadEventRecord(auth, ev) && (!workHint || ev.context?.workId === workHint || auth.grantedEventIds?.includes(ev.eventId))) {
             push(eventToItem(ev, 'sidecar'), undefined, ev);
           }
         }
@@ -148,7 +149,7 @@ export class MemoryQueryEngine {
     telemetry?: SidecarTelemetryTracker
   ): Promise<ReflectResponse> {
     if (auth.restrictedNoPrivate || auth.role === 'work-scoped-reader') {
-      throw new MemoryError('FORBIDDEN', 'memory_reflect requires supervisor-reader, mutator, or admin role', 403);
+      throw new MemoryError('FORBIDDEN', 'memory_reflect requires supervisor-reader, harness-client, mutator, or admin role', 403);
     }
     const maxChars = Math.max(100, Math.min(16_000, Math.trunc(req.maxChars ?? 2000)));
     const limit = Math.max(1, Math.min(20, Math.trunc(req.limit ?? 8)));
@@ -227,7 +228,7 @@ export class MemoryQueryEngine {
       for (const row of rows) {
         const ev = mapEventRow(row);
         if (!allowPlaybooks && isPlaybookKind(ev.kind)) continue;
-        if (!canReadEvent(auth, ev.eventId, ev.context?.workId)) continue;
+        if (!canReadEventRecord(auth, ev)) continue;
         if (req.workHint && ev.context?.workId !== req.workHint && !auth.grantedEventIds?.includes(ev.eventId)) continue;
         events.push(ev);
         if (events.length > limit) break;
@@ -251,7 +252,7 @@ export class MemoryQueryEngine {
       const ev = this.store.getEventById(auth.ownerId, req.targetId);
       if (!ev || ev.deletedAt) throw new MemoryError('NOT_FOUND', 'Event not found or deleted', 404);
       if (auth.role === 'work-scoped-reader' && isPlaybookKind(ev.kind)) throw new MemoryError('FORBIDDEN', 'Active workers cannot read playbook lifecycle events', 403);
-      if (!canReadEvent(auth, ev.eventId, ev.context?.workId)) throw new MemoryError('FORBIDDEN', 'Access denied', 403);
+      if (!canReadEventRecord(auth, ev)) throw new MemoryError('FORBIDDEN', 'Access denied', 403);
       const offset = Math.max(0, Math.trunc(req.offset ?? 0));
       const maxChars = Math.max(100, Math.min(16_000, Math.trunc(req.maxChars ?? 4000)));
       const full = ev.body ?? '';
@@ -276,12 +277,12 @@ export class MemoryQueryEngine {
     if (req.targetKind === 'artifact') {
       const art = this.store.getArtifactById(auth.ownerId, req.targetId);
       if (!art || art.deletedAt) throw new MemoryError('NOT_FOUND', 'Artifact not found or deleted', 404);
-      if (!canReadArtifact(auth, art.artifactId, auth.ownerId, this.store)) throw new MemoryError('FORBIDDEN', 'Access denied', 403);
+      if (!canReadArtifact(auth, art.artifactId, auth.ownerId, this.store, art.sensitivity)) throw new MemoryError('FORBIDDEN', 'Access denied', 403);
       return { artifact: art };
     }
     const mem = this.store.getMemoryById(auth.ownerId, req.targetId);
     if (!mem || mem.status === 'withdrawn') throw new MemoryError('NOT_FOUND', 'Memory not found', 404);
-    if (!canReadWork(auth, mem.appliesTo)) throw new MemoryError('FORBIDDEN', 'Access denied', 403);
+    if (!canReadMemoryRecord(auth, mem)) throw new MemoryError('FORBIDDEN', 'Access denied', 403);
     return { memory: mem };
   }
 
