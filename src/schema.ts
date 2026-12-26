@@ -77,6 +77,10 @@ CREATE TABLE IF NOT EXISTS event_context (
   mission_id TEXT,
   node_id TEXT,
   attempt INTEGER,
+  root_session_id TEXT,
+  context_id TEXT,
+  invocation_id TEXT,
+  capture_role TEXT,
   FOREIGN KEY (event_id) REFERENCES events(event_id) ON DELETE CASCADE
 );
 

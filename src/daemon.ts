@@ -10,6 +10,7 @@ import { resolveCognitionEgressPolicy } from './cognition-keys.js';
 import { OpenAICompatibleCognitionExtractor } from './cognition-llm.js';
 import { consolidateOwnerMemory, listDigests } from './cognition-synthesis.js';
 import type { CognitionMode, DigestCategory } from './cognition-types.js';
+import { DelegationStore } from './delegation-store.js';
 import type { EngineEgressPolicy } from './egress-policy.js';
 import { type MemoryExtractorAdapter, RuleBasedMemoryExtractor } from './extractor.js';
 import { MemoryJobWorker } from './job-worker.js';
@@ -50,6 +51,7 @@ export interface MemoryDaemon {
   readonly url: string;
   readonly store: MemoryCoreStore;
   readonly authStore: AuthStore;
+  readonly delegationStore: DelegationStore;
   readonly query: MemoryQueryEngine;
   readonly worker: MemoryJobWorker;
   readonly server: http.Server;
@@ -112,6 +114,7 @@ export async function startMemoryDaemon(opts: MemoryDaemonOptions): Promise<Memo
   try {
     store = new MemoryCoreStore(dataDir);
     const authStore = new AuthStore(opts.tokensFile ?? path.join(dataDir, 'tokens.json'));
+    const delegationStore = new DelegationStore(store);
     const query = new MemoryQueryEngine(store);
     const sidecar = opts.sidecar ?? (opts.sidecarUrl
       ? new HindsightHttpAdapter({
@@ -166,6 +169,7 @@ export async function startMemoryDaemon(opts: MemoryDaemonOptions): Promise<Memo
       store,
       query,
       authStore,
+      delegationStore,
       sidecar,
       worker,
       cognitionStatus,
@@ -225,6 +229,7 @@ export async function startMemoryDaemon(opts: MemoryDaemonOptions): Promise<Memo
       url,
       store,
       authStore,
+      delegationStore,
       query,
       worker,
       server,

@@ -19,6 +19,17 @@ export interface McpToolDef {
   run: (args: Record<string, unknown>, auth: AuthContext) => unknown | Promise<unknown>;
 }
 
+const WRITE_TOOLS = new Set(['memory_record_event', 'memory_correct', 'memory_forget']);
+
+export function isToolAllowedForAuth(tool: McpToolDef, auth: AuthContext): boolean {
+  if (!auth.grant) return tool.roles.includes(auth.role);
+  if (tool.name === 'memory_forget') return false;
+  if (!auth.grant.allowedTools.includes(tool.name)) return false;
+  if (WRITE_TOOLS.has(tool.name)) return auth.grant.canWrite === true;
+  if (tool.name === 'memory_reflect' && auth.role === 'work-scoped-reader') return false;
+  return true;
+}
+
 const SINGLE_EVENT_PROPS = {
   body: { type: 'string' },
   actor: { type: 'string' },

@@ -283,7 +283,7 @@ test('P0.1: orthogonal 3-level sensitivity, cross-compartment invariant, role ce
       assert.equal(migrated.getMemoryById('o', 'm_leaked_a').sensitivity, 'public');
       assert.equal(migrated.getMemoryById('o', 'm_leaked_ab').appliesTo, 'global');
       assert.equal(migrated.getMemoryById('o', 'm_leaked_ab').sensitivity, 'private');
-      assert.equal(Number(migrated.db.prepare('PRAGMA user_version').get().user_version), 2);
+      assert.ok(Number(migrated.db.prepare('PRAGMA user_version').get().user_version) >= 2);
     } finally {
       migrated.close();
     }

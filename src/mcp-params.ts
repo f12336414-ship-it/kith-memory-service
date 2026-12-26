@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { normalizeCompartment } from './sensitivity.js';
 import {
   assertSupportedCriticalExtensions,
   assertValidSensitivity,
   type AuthContext,
   type EventInput,
+  MemoryError,
 } from './types.js';
 
 export class McpParamError extends Error {
@@ -95,9 +97,15 @@ function parseOneEvent(raw: Record<string, unknown>, auth: AuthContext, label: s
   const sensitivityRaw = optString(raw, 'sensitivity');
   let sensitivity: EventInput['sensitivity'];
   try {
-    sensitivity = assertValidSensitivity(sensitivityRaw) ?? 'private';
+    const defaultSens = auth.grant && auth.allowedSensitivities?.length && !auth.allowedSensitivities.includes('private')
+      ? auth.allowedSensitivities[0]
+      : 'private';
+    sensitivity = assertValidSensitivity(sensitivityRaw) ?? defaultSens;
   } catch (err) {
     throw new McpParamError(err instanceof Error ? err.message : String(err));
+  }
+  if (auth.grant && auth.allowedSensitivities?.length && sensitivity && !auth.allowedSensitivities.includes(sensitivity)) {
+    throw new MemoryError('FORBIDDEN', `Sensitivity "${sensitivity}" exceeds grant allowedSensitivities`, 403);
   }
   const extensions = optRecord(raw, 'extensions');
   const criticalExtensions = optRecord(raw, 'critical_extensions');
@@ -106,6 +114,29 @@ function parseOneEvent(raw: Record<string, unknown>, auth: AuthContext, label: s
   } catch (err) {
     throw new McpParamError(err instanceof Error ? err.message : String(err));
   }
+  const reqWorkId = optString(raw, 'work_id');
+  let workId = reqWorkId ?? 'main';
+  if (auth.grant) {
+    const scopes = auth.grant.allowedScopes;
+    if (!scopes.includes('*')) {
+      if (reqWorkId !== undefined) {
+        const reqComp = normalizeCompartment(reqWorkId);
+        const ok = reqComp === null ? (scopes.includes('global') || scopes.includes('main')) : scopes.includes(reqComp);
+        if (!ok) throw new MemoryError('FORBIDDEN', `work_id "${reqWorkId}" is outside grant allowedScopes`, 403);
+        workId = reqWorkId;
+      } else {
+        workId = auth.workId ?? scopes[0] ?? 'main';
+      }
+    }
+  }
+  const trustedLineage = auth.grant
+    ? {
+        rootSessionId: auth.grant.rootSessionId,
+        contextId: auth.grant.contextId,
+        invocationId: auth.grant.invocationId,
+        captureRole: auth.grant.mode,
+      }
+    : {};
   return {
     sourceEventId,
     kind,
@@ -116,8 +147,9 @@ function parseOneEvent(raw: Record<string, unknown>, auth: AuthContext, label: s
     context: {
       conversationId: optString(raw, 'conversation_id'),
       turnId: optString(raw, 'turn_id'),
-      workId: optString(raw, 'work_id') ?? 'main',
+      workId,
       originScope: optString(raw, 'origin_scope') ?? auth.sourceId ?? 'main',
+      ...trustedLineage,
     },
     ...(optRecord(raw, 'metadata') ? { metadata: optRecord(raw, 'metadata') } : {}),
     ...(extensions ? { extensions } : {}),

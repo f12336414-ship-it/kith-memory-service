@@ -13,7 +13,7 @@ import {
 import { initDatabase } from './schema.js';
 import { sha256Hex, stableStringify, tokenizeForFts } from './tokenizer.js';
 import { correctMemoryInTx, createMemoryInTx, forgetSourceInTx, withdrawMemoryInTx } from './store-mutations.js';
-import { mapArtifactRow, mapChangeRow, mapEventRow, mapMemoryRow } from './row-mappers.js';
+import { EVENT_CONTEXT_COLS, mapArtifactRow, mapChangeRow, mapEventRow, mapMemoryRow } from './row-mappers.js';
 import {
   type AppendEventResult, type ArtifactInput, type ArtifactRecord, assertSupportedCriticalExtensions,
   assertValidSensitivity, type ChangeRecord, type EngineState, type EntityKind, type EventInput,
@@ -201,8 +201,8 @@ export class MemoryCoreStore {
           item.metadata ? JSON.stringify(item.metadata) : null, isDir, sensitivity, extJson, critJson
         );
         const ctx = item.context;
-        this.db.prepare(`INSERT INTO event_context (event_id, owner_id, conversation_id, turn_id, origin_scope, origin_message_id, work_id, task_id, parent_task_id, mission_id, node_id, attempt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-          .run(eventId, ownerId, ctx?.conversationId ?? null, ctx?.turnId ?? null, ctx?.originScope ?? null, ctx?.originMessageId ?? null, ctx?.workId ?? null, ctx?.taskId ?? null, ctx?.parentTaskId ?? null, ctx?.missionId ?? null, ctx?.nodeId ?? null, ctx?.attempt ?? null);
+        this.db.prepare(`INSERT INTO event_context (event_id, owner_id, conversation_id, turn_id, origin_scope, origin_message_id, work_id, task_id, parent_task_id, mission_id, node_id, attempt, root_session_id, context_id, invocation_id, capture_role) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(eventId, ownerId, ctx?.conversationId ?? null, ctx?.turnId ?? null, ctx?.originScope ?? null, ctx?.originMessageId ?? null, ctx?.workId ?? null, ctx?.taskId ?? null, ctx?.parentTaskId ?? null, ctx?.missionId ?? null, ctx?.nodeId ?? null, ctx?.attempt ?? null, ctx?.rootSessionId ?? null, ctx?.contextId ?? null, ctx?.invocationId ?? null, ctx?.captureRole ?? null);
         this.db.prepare('INSERT INTO events_fts (event_id, owner_id, work_id, tokens) VALUES (?, ?, ?, ?)')
           .run(eventId, ownerId, ctx?.workId ?? '', tokenizeForFts(item.body));
         bindEventArtifactDigestsInTx(this, ownerId, eventId, item.artifactDigests, now);
@@ -281,7 +281,7 @@ export class MemoryCoreStore {
   }
   getEventById(ownerId: string, eventId: string): EventRecord | null {
     const row = this.db.prepare(
-      `SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt
+      `SELECT e.*, ${EVENT_CONTEXT_COLS}
        FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id WHERE e.owner_id = ? AND e.event_id = ?`
     ).get(ownerId, eventId) as Record<string, unknown> | undefined;
     return row ? mapEventRow(row) : null;

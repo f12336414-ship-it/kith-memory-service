@@ -1,12 +1,14 @@
 import { extractTopicTokens, hasTopicOverlap } from './directives.js';
 import {
+  buildEventScopeClause,
+  buildMemoryScopeClause,
   canReadEventRecord,
   canReadMemoryRecord,
   getEffectiveSensitivities,
-  isPrivilegedReader,
   sameCompartmentOrGlobal,
 } from './query-access.js';
 import { eventToItem, isPlaybookKind } from './query-helpers.js';
+import { EVENT_CONTEXT_COLS } from './row-mappers.js';
 import { normalizeCompartment } from './sensitivity.js';
 import { mapEventRow, mapMemoryRow, type MemoryCoreStore } from './store.js';
 import { matchesExactQueryTerms } from './tokenizer.js';
@@ -33,67 +35,6 @@ export function matchesMemoryTemporal(m: MemoryRecord, req: RecallRequest): bool
     return m.recordedAt <= req.knownAt && (!m.recordedTo || m.recordedTo > req.knownAt);
   }
   return m.status === 'active' && m.recordedTo === null;
-}
-
-function buildMemoryScopeClause(auth: AuthContext, workHint?: string): { sql: string; params: string[] } {
-  const hintComp = normalizeCompartment(workHint);
-  if (isPrivilegedReader(auth)) {
-    if (!workHint) return { sql: '', params: [] };
-    if (hintComp === null) return { sql: "AND m.applies_to IN ('global', 'main')", params: [] };
-    return { sql: "AND m.applies_to IN ('global', 'main', ?)", params: [hintComp] };
-  }
-  const authComp = normalizeCompartment(auth.workId);
-  const publicGlobal = "(m.applies_to IN ('global', 'main') AND m.sensitivity = 'public')";
-  if (authComp && (!workHint || hintComp === authComp)) {
-    return { sql: `AND (${publicGlobal} OR m.applies_to = ?)`, params: [authComp] };
-  }
-  return { sql: `AND ${publicGlobal}`, params: [] };
-}
-
-function buildEventScopeClause(auth: AuthContext, workHint?: string): { sql: string; params: string[] } {
-  let baseSql = '';
-  const baseParams: string[] = [];
-  const hintComp = normalizeCompartment(workHint);
-  const publicNull = "((c.work_id IS NULL OR c.work_id IN ('', 'main', 'global')) AND e.sensitivity = 'public')";
-
-  if (isPrivilegedReader(auth)) {
-    if (workHint) {
-      baseSql = hintComp === null ? "(c.work_id IS NULL OR c.work_id IN ('', 'main', 'global'))" : 'c.work_id = ?';
-      if (hintComp !== null) baseParams.push(hintComp);
-    } else {
-      return { sql: '', params: [] };
-    }
-  } else {
-    const authComp = normalizeCompartment(auth.workId);
-    if (workHint) {
-      if (hintComp === null) {
-        baseSql = publicNull;
-      } else if (authComp && hintComp === authComp) {
-        baseSql = 'c.work_id = ?';
-        baseParams.push(authComp);
-      } else {
-        baseSql = '0';
-      }
-    } else if (authComp) {
-      baseSql = `(${publicNull} OR c.work_id = ?)`;
-      baseParams.push(authComp);
-    } else {
-      baseSql = publicNull;
-    }
-  }
-
-  const granted = [...new Set((auth.grantedEventIds ?? []).filter((id) => typeof id === 'string' && id.length > 0))];
-  if (granted.length === 0) {
-    return { sql: `AND (${baseSql})`, params: baseParams };
-  }
-  const placeholders = granted.map(() => '?').join(', ');
-  if (baseSql === '0') {
-    return { sql: `AND e.event_id IN (${placeholders})`, params: granted };
-  }
-  return {
-    sql: `AND (${baseSql} OR e.event_id IN (${placeholders}))`,
-    params: [...baseParams, ...granted],
-  };
 }
 
 export function searchAuthorizedFtsMemories(
@@ -198,8 +139,7 @@ export function searchAuthorizedFtsEvents(
   }
   const scope = buildEventScopeClause(auth, workHint);
   const sens = buildSensitivityClause(auth, 'e.sensitivity');
-  const sql = `SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id,
-      c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt
+  const sql = `SELECT e.*, ${EVENT_CONTEXT_COLS}
     FROM events_fts f
     JOIN events e ON e.event_id = f.event_id
     LEFT JOIN event_context c ON c.event_id = e.event_id
@@ -248,7 +188,7 @@ export function collectUnextractedTailFromStore(
   if (temporal?.knownAt) { tempClauses.push('e.recorded_at <= ?'); tempParams.push(temporal.knownAt); }
   const sens = buildSensitivityClause(auth, 'e.sensitivity');
   const tempSql = tempClauses.length > 0 ? ` AND ${tempClauses.join(' AND ')}` : '';
-  const baseSql = `SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id WHERE e.owner_id = ? AND e.seq > ? AND e.deleted_at IS NULL AND e.body IS NOT NULL${tempSql} ${sens.sql}`;
+  const baseSql = `SELECT e.*, ${EVENT_CONTEXT_COLS} FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id WHERE e.owner_id = ? AND e.seq > ? AND e.deleted_at IS NULL AND e.body IS NOT NULL${tempSql} ${sens.sql}`;
   const dirRows = store.db.prepare(`${baseSql} AND e.is_directive = 1 ORDER BY e.seq DESC LIMIT 200`).all(ownerId, extractedThrough, ...tempParams, ...sens.params) as Array<Record<string, unknown>>;
   const seenTopicSets: Array<{ scope: string; tokens: Set<string> }> = [];
   for (const row of dirRows) {

@@ -2,28 +2,23 @@ import { timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import type { AuthStore } from './auth-store.js';
 import { listApplicableActiveConstraints } from './constraints.js';
+import { handleDelegationRoute } from './delegation-routes.js';
+import { DelegationStore } from './delegation-store.js';
+import { GRANT_TOKEN_PREFIX } from './delegation-types.js';
 import type { MemoryJobWorker } from './job-worker.js';
-import { buildMcpTools, McpParamError } from './mcp-tools.js';
+import { handleMcpRequest } from './mcp-handler.js';
+import { buildMcpTools } from './mcp-tools.js';
 import type { MemoryQueryEngine } from './query.js';
 import { type CognitionHealthStatus, handleAuxiliaryRoute, readJsonBody, sendJson } from './server-routes.js';
+import { parseIngestMode, parseIntParam, validateSyncEvent } from './server-sync.js';
 import { type SidecarEngineAdapter, SidecarTelemetryTracker } from './sidecar.js';
 import type { MemoryCoreStore } from './store.js';
 import {
   type ArtifactInput,
-  assertSupportedCriticalExtensions,
-  assertValidSensitivity,
   type AuthContext,
-  type EventInput,
   type ForgetResult,
-  type IngestMode,
   MemoryError,
 } from './types.js';
-
-function parseIngestMode(raw: unknown, fieldName: string): IngestMode | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  if (raw === 'live' || raw === 'backfill') return raw;
-  throw new MemoryError('INVALID_PARAM', `Parameter "${fieldName}" must be "live" or "backfill"`, 400);
-}
 
 const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$/i;
 const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$/i;
@@ -31,34 +26,6 @@ const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::([
 function matchesLoopback(re: RegExp, value: string): boolean {
   const m = re.exec(value);
   return Boolean(m && (m[1] === undefined || Number(m[1]) <= 65535));
-}
-
-function parseIntParam(raw: string | null, fallback: number, name: string, min = 0): number {
-  if (raw === null) return fallback;
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) throw new MemoryError('INVALID_PARAM', `Parameter "${name}" must be a non-negative integer`, 400);
-  const val = Number(trimmed);
-  if (!Number.isSafeInteger(val) || val < min) throw new MemoryError('INVALID_PARAM', `Parameter "${name}" out of range`, 400);
-  return val;
-}
-
-function validateSyncEvent(ev: unknown, idx: number, strictHarness: boolean): EventInput {
-  if (!ev || typeof ev !== 'object' || Array.isArray(ev)) throw new MemoryError('INVALID_EVENT', `events[${idx}] must be an object`, 400);
-  const r = ev as Record<string, unknown>;
-  for (const f of ['sourceEventId', 'kind', 'actor', 'occurredAt'] as const) {
-    if (typeof r[f] !== 'string' || r[f].length === 0) throw new MemoryError('INVALID_EVENT', `events[${idx}].${f} must be a non-empty string`, 400);
-  }
-  if (typeof r.body !== 'string') throw new MemoryError('INVALID_EVENT', `events[${idx}].body must be a string`, 400);
-  if (strictHarness) {
-    if (r.body.trim().length === 0) throw new MemoryError('INVALID_EVENT', `events[${idx}].body must not be whitespace-only`, 400);
-    if (Number.isNaN(Date.parse(r.occurredAt as string))) {
-      throw new MemoryError('INVALID_EVENT', `events[${idx}].occurredAt must be a valid ISO timestamp`, 400);
-    }
-  }
-  assertValidSensitivity(r.sensitivity as string | undefined);
-  assertSupportedCriticalExtensions(r.criticalExtensions as Record<string, unknown> | undefined);
-  const evMode = parseIngestMode(r.ingest_mode ?? r.ingestMode, `events[${idx}].ingest_mode`);
-  return evMode ? { ...(ev as EventInput), ingestMode: evMode } : (ev as EventInput);
 }
 
 function tokenMatch(header: string | undefined, expected: string): boolean {
@@ -73,6 +40,7 @@ export interface MemoryServerOptions {
   query: MemoryQueryEngine;
   tokens?: ReadonlyMap<string, AuthContext>;
   authStore?: AuthStore;
+  delegationStore?: DelegationStore;
   sidecar?: SidecarEngineAdapter;
   sidecarTelemetry?: SidecarTelemetryTracker;
   worker?: MemoryJobWorker;
@@ -84,22 +52,30 @@ export interface MemoryServerOptions {
 
 export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
   const { store, query, tokens, authStore, sidecar, worker, cognitionStatus, onForget, onConsolidate, onListDigests } = opts;
+  const delegation = opts.delegationStore ?? new DelegationStore(store);
   const sidecarTelemetry = opts.sidecarTelemetry ?? new SidecarTelemetryTracker(Boolean(sidecar));
   const mcpTools = buildMcpTools({ store, query, sidecar, sidecarTelemetry, onForget });
   const auxDeps = { store, sidecar, sidecarTelemetry, worker, cognitionStatus, onConsolidate, onListDigests };
 
-  const resolveAuth = (req: http.IncomingMessage): AuthContext | null => {
+  const resolveAuth = (req: http.IncomingMessage): { ok: true; auth: AuthContext } | { ok: false; error: string; code?: string } => {
     const header = req.headers.authorization;
+    if (header && header.startsWith('Bearer ')) {
+      const raw = header.slice('Bearer '.length).trim();
+      if (raw.startsWith(GRANT_TOKEN_PREFIX)) {
+        const res = delegation.resolveGrant(raw);
+        return res.ok ? { ok: true, auth: res.auth } : { ok: false, error: res.error, code: res.code };
+      }
+    }
     if (authStore) {
       const resolved = authStore.resolveBearer(header);
-      if (resolved) return resolved;
+      if (resolved) return { ok: true, auth: resolved };
     }
     if (tokens) {
       for (const [token, ctx] of tokens.entries()) {
-        if (tokenMatch(header, token)) return ctx;
+        if (tokenMatch(header, token)) return { ok: true, auth: ctx };
       }
     }
-    return null;
+    return { ok: false, error: 'Unauthorized' };
   };
 
   return http.createServer(async (req, res) => {
@@ -113,13 +89,18 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
         const hostPort = new URL(`http://${host}`).port || '80';
         if (originPort !== hostPort) { sendJson(res, 403, { error: 'Forbidden origin port' }); return; }
       }
-      const auth = resolveAuth(req);
-      if (!auth) { sendJson(res, 401, { error: 'Unauthorized' }); return; }
+      const authRes = resolveAuth(req);
+      if (!authRes.ok) {
+        sendJson(res, 401, authRes.code ? { error: authRes.error, code: authRes.code } : { error: authRes.error });
+        return;
+      }
+      const auth = authRes.auth;
 
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
       const method = req.method ?? 'GET';
       const p = url.pathname;
 
+      if (await handleDelegationRoute(method, url, req, res, auth, delegation)) return;
       if (await handleAuxiliaryRoute(method, url, req, res, auth, auxDeps)) return;
 
       if (method === 'PUT' && p.startsWith('/v1/blobs/')) {
@@ -161,7 +142,11 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
       }
 
       if (method === 'POST' && p === '/v1/sync/events') {
-        if (auth.role !== 'sync-writer' && auth.role !== 'harness-client' && auth.role !== 'admin') {
+        if (auth.grant) {
+          if (!auth.grant.canWrite || !auth.grant.allowedTools.includes('memory_record_event')) {
+            throw new MemoryError('FORBIDDEN', 'Grant does not allow event writes', 403);
+          }
+        } else if (auth.role !== 'sync-writer' && auth.role !== 'harness-client' && auth.role !== 'admin') {
           throw new MemoryError('FORBIDDEN', 'sync-writer or harness-client required', 403);
         }
         const body = await readJsonBody(req);
@@ -174,31 +159,27 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
         }
         const bodyGen = typeof bodyGenRaw === 'string' && bodyGenRaw.trim() ? bodyGenRaw.trim() : undefined;
         if ((hdrGen && hdrGen !== dsInfo.generationId) || (bodyGen && bodyGen !== dsInfo.generationId)) {
-          sendJson(res, 409, {
-            error: 'EPOCH_MISMATCH',
-            code: 'EPOCH_MISMATCH',
-            ...dsInfo,
-            committedSeq: store.currentSeq(auth.ownerId),
-          });
+          sendJson(res, 409, { error: 'EPOCH_MISMATCH', code: 'EPOCH_MISMATCH', ...dsInfo, committedSeq: store.currentSeq(auth.ownerId) });
           return;
         }
         const ingestMode = parseIngestMode(body.ingest_mode ?? body.ingestMode, 'ingest_mode') ?? 'live';
         const requestedSourceId = typeof body.sourceId === 'string' && body.sourceId.length > 0 ? body.sourceId : undefined;
-        const sourceId = auth.role === 'admin'
-          ? (requestedSourceId ?? auth.sourceId ?? 'default')
-          : (auth.sourceId ?? (auth.role === 'harness-client' ? 'mcp_client' : (requestedSourceId ?? 'default')));
+        const sourceId = auth.grant
+          ? (auth.sourceId ?? auth.grant.principalId)
+          : (auth.role === 'admin'
+            ? (requestedSourceId ?? auth.sourceId ?? 'default')
+            : (auth.sourceId ?? (auth.role === 'harness-client' ? 'mcp_client' : (requestedSourceId ?? 'default'))));
         if (body.artifacts !== undefined && !Array.isArray(body.artifacts)) throw new MemoryError('INVALID_PARAM', 'Parameter "artifacts" must be an array', 400);
         if (body.events !== undefined && !Array.isArray(body.events)) throw new MemoryError('INVALID_PARAM', 'Parameter "events" must be an array', 400);
         const rawEvents = (body.events ?? []) as unknown[];
-        const strictHarness = auth.role === 'harness-client';
-        if (strictHarness && rawEvents.length > 200) {
+        if ((auth.role === 'harness-client' || Boolean(auth.grant)) && rawEvents.length > 200) {
           throw new MemoryError('INVALID_PARAM', 'harness-client batch size must not exceed 200 events', 400);
         }
         const artifacts = ((body.artifacts ?? []) as unknown[]).map((a, idx) => {
           if (!a || typeof a !== 'object' || Array.isArray(a)) throw new MemoryError('INVALID_ARTIFACT', `artifacts[${idx}] must be an object`, 400);
           return a as ArtifactInput;
         });
-        const events = rawEvents.map((ev, idx) => validateSyncEvent(ev, idx, strictHarness));
+        const events = rawEvents.map((ev, idx) => validateSyncEvent(ev, idx, auth));
         const registeredArtifacts = artifacts.map((a) => store.registerArtifact(auth.ownerId, a));
         const results = store.appendEvents(auth.ownerId, sourceId, events, { ingestMode });
         sendJson(res, 200, { ok: true, ...store.getDatasetInfo(), committedSeq: store.currentSeq(auth.ownerId), artifacts: registeredArtifacts, results });
@@ -219,12 +200,7 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
           || (reqEpoch !== undefined && reqEpoch !== dsInfo.epoch)
           || (reqGen && reqGen !== dsInfo.generationId)
         ) {
-          sendJson(res, 409, {
-            error: 'EPOCH_MISMATCH',
-            code: 'EPOCH_MISMATCH',
-            ...dsInfo,
-            committedSeq: store.currentSeq(auth.ownerId),
-          });
+          sendJson(res, 409, { error: 'EPOCH_MISMATCH', code: 'EPOCH_MISMATCH', ...dsInfo, committedSeq: store.currentSeq(auth.ownerId) });
           return;
         }
         sendJson(res, 200, { ...dsInfo, committedSeq: store.currentSeq(auth.ownerId), changes: store.listChanges(auth.ownerId, afterSeq, limit) });
@@ -244,40 +220,7 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
       }
 
       if (method === 'POST' && p === '/mcp') {
-        const rpc = await readJsonBody(req);
-        const id = rpc.id ?? null;
-        const rpcMethod = String(rpc.method ?? '');
-        if (rpcMethod === 'initialize') {
-          sendJson(res, 200, { jsonrpc: '2.0', id, result: { protocolVersion: '2025-11-25', serverInfo: { name: 'kith-memory-service', version: '1.0.0' }, capabilities: { tools: {} } } });
-          return;
-        }
-        if (rpcMethod === 'tools/list') {
-          const allowed = mcpTools.filter((t) => t.roles.includes(auth.role)).map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }));
-          sendJson(res, 200, { jsonrpc: '2.0', id, result: { tools: allowed } });
-          return;
-        }
-        if (rpcMethod === 'tools/call') {
-          const params = (rpc.params && typeof rpc.params === 'object' ? rpc.params : {}) as Record<string, unknown>;
-          const toolName = typeof params.name === 'string' ? params.name : '';
-          if (params.arguments !== undefined && (params.arguments === null || typeof params.arguments !== 'object' || Array.isArray(params.arguments))) {
-            sendJson(res, 200, { jsonrpc: '2.0', id, error: { code: -32602, message: 'Tool arguments must be an object' } });
-            return;
-          }
-          const tool = mcpTools.find((t) => t.name === toolName);
-          if (!tool || !tool.roles.includes(auth.role)) {
-            sendJson(res, 200, { jsonrpc: '2.0', id, error: { code: -32601, message: `Tool not available for role ${auth.role}: ${toolName}` } });
-            return;
-          }
-          try {
-            const out = await tool.run((params.arguments ?? {}) as Record<string, unknown>, auth);
-            sendJson(res, 200, { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(out) }] } });
-          } catch (toolErr) {
-            if (toolErr instanceof McpParamError) sendJson(res, 200, { jsonrpc: '2.0', id, error: { code: -32602, message: toolErr.message } });
-            else throw toolErr;
-          }
-          return;
-        }
-        sendJson(res, 200, { jsonrpc: '2.0', id, error: { code: -32601, message: `Unsupported method: ${rpcMethod}` } });
+        await handleMcpRequest(req, res, auth, mcpTools);
         return;
       }
 

@@ -5,6 +5,7 @@ import type { EngineEgressPolicy } from './egress-policy.js';
 import { commitEventExtractionInTx } from './extractor-consolidate.js';
 import type { MemoryExtractorAdapter } from './extractor.js';
 import { claimJobBatch, finalizeRebuildState, type JobRow, markJobFailedRecord, processSidecarJob, streamRebuildSidecar } from './job-worker-helpers.js';
+import { EVENT_CONTEXT_COLS } from './row-mappers.js';
 import type { SidecarEngineAdapter } from './sidecar.js';
 import { mapEventRow, type MemoryCoreStore } from './store.js';
 import { MemoryError } from './types.js';
@@ -114,7 +115,7 @@ export class MemoryJobWorker {
     }
 
     const rows = this.store.db.prepare(
-      `SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt
+      `SELECT e.*, ${EVENT_CONTEXT_COLS}
        FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id WHERE e.owner_id = ? AND e.seq > ? ORDER BY e.seq ASC LIMIT ?`
     ).all(ownerId, state.extractedThrough, Math.max(1, Math.min(200, limit))) as Array<Record<string, unknown>>;
 

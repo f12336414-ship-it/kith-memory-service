@@ -9,19 +9,24 @@ import {
   MEMORY_KNOWN_FIELDS, normalizeArchiveSensitivity, parseArchiveMajorVersion, validateRowExtensions,
 } from './archive-codec.js';
 import {
+  DELEGATION_ARCHIVE_FILES, encodeEventWithDelegation, exportDelegationTables,
+  extractEventDelegation, importDelegationTables, verifyNoGrantLeakInArchive, verifySnapshotMirror,
+} from './archive-delegation.js';
+import {
   archiveFileEntry as fileEntry, assertNoForgetLeaks, collectEventArtifactIds,
-  exportTombstoneCheckpoint, importIdentityRow, listRelativeFiles, publishStagedArchive,
+  exportTombstoneCheckpoint, exportTombstoneLog, importIdentityRow, listRelativeFiles, publishStagedArchive,
   readJsonl, readStrictTombstoneCheckpoint, readStrictTombstoneLog,
   validateArchiveJsonlExtensions, verifyTombstoneFreshness, writeJsonl,
 } from './archive-helpers.js';
 import { bumpDatasetEpoch, getDatasetInfo } from './dataset-lineage.js';
 import { isDirectiveEvent } from './directives.js';
+import { EVENT_CONTEXT_COLS } from './row-mappers.js';
 import { SCHEMA_VERSION } from './schema.js';
 import { MemoryCoreStore } from './store.js';
 import { sha256Hex } from './tokenizer.js';
 import { type ArchiveFileEntry, MemoryError } from './types.js';
 
-export { exportTombstoneCheckpoint };
+export { exportTombstoneCheckpoint, exportTombstoneLog };
 
 export async function exportArchive(store: MemoryCoreStore, outDir: string): Promise<CanonicalArchiveManifest> {
   const resolvedOut = path.resolve(outDir);
@@ -48,7 +53,7 @@ export async function exportArchive(store: MemoryCoreStore, outDir: string): Pro
       const sources = snap.prepare('SELECT * FROM sources ORDER BY source_id').all() as Array<Record<string, unknown>>;
       const works = snap.prepare('SELECT * FROM works ORDER BY work_id').all() as Array<Record<string, unknown>>;
       const identityRows = snap.prepare('SELECT * FROM identities ORDER BY owner_id, identity_id').all() as Array<Record<string, unknown>>;
-      const events = snap.prepare('SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id ORDER BY e.seq ASC').all() as Array<Record<string, unknown>>;
+      const events = snap.prepare(`SELECT e.*, ${EVENT_CONTEXT_COLS} FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id ORDER BY e.seq ASC`).all() as Array<Record<string, unknown>>;
       const memories = snap.prepare('SELECT * FROM memories ORDER BY memory_id, revision').all() as Array<Record<string, unknown>>;
       const constraints = snap.prepare('SELECT * FROM constraints ORDER BY seq ASC, constraint_id ASC').all() as Array<Record<string, unknown>>;
       const relations = snap.prepare('SELECT owner_id, from_kind, from_id, type, to_kind, to_id, created_at FROM relations ORDER BY id ASC').all() as Array<Record<string, unknown>>;
@@ -67,7 +72,7 @@ export async function exportArchive(store: MemoryCoreStore, outDir: string): Pro
         ...identityRows.map((r) => encodeIdentityExportRow(r, rowMeta)),
       ];
       writeJsonl(path.join(stageDir, 'identities.jsonl'), identities);
-      writeJsonl(path.join(stageDir, 'events.jsonl'), events.map((ev) => encodeCanonicalRow({ ...ev, artifact_ids_json: JSON.stringify(eventArtifactIds.get(String(ev.event_id)) ?? []) }, rowMeta)));
+      writeJsonl(path.join(stageDir, 'events.jsonl'), events.map((ev) => encodeEventWithDelegation(ev, eventArtifactIds.get(String(ev.event_id)) ?? [], rowMeta)));
       writeJsonl(path.join(stageDir, 'memories.jsonl'), memories.map((m) => encodeCanonicalRow(m, rowMeta)));
       writeJsonl(path.join(stageDir, 'constraints.jsonl'), constraints);
       writeJsonl(path.join(stageDir, 'relations.jsonl'), relations);
@@ -75,6 +80,7 @@ export async function exportArchive(store: MemoryCoreStore, outDir: string): Pro
       writeJsonl(path.join(stageDir, 'tombstones.jsonl'), tombstones);
       writeJsonl(path.join(stageDir, 'artifacts.jsonl'), artifacts.map((a) => encodeCanonicalRow(a, rowMeta)));
       writeJsonl(path.join(stageDir, 'gaps.jsonl'), gaps);
+      const delCounts = exportDelegationTables(snap, stageDir, rowMeta);
       fs.writeFileSync(
         path.join(stageDir, 'schema', 'schema-v1.json'),
         JSON.stringify({ schemaVersion: SCHEMA_VERSION, specVersion: CANONICAL_FORMAT_VERSION, canonicalSource: 'jsonl', dataset_id: dsInfo.datasetId, epoch: dsInfo.epoch, generation_id: dsInfo.generationId, timeZone: 'UTC', snapshotSeq }, null, 2) + '\n',
@@ -94,19 +100,20 @@ export async function exportArchive(store: MemoryCoreStore, outDir: string): Pro
         files.push(fileEntry(stageDir, dst));
       }
 
-      snap.exec('DROP TABLE IF EXISTS events_fts; DROP TABLE IF EXISTS memories_fts; DROP TABLE IF EXISTS jobs; DROP TABLE IF EXISTS cognition_proposals; DROP TABLE IF EXISTS memory_digests;');
+      snap.exec('DROP TABLE IF EXISTS events_fts; DROP TABLE IF EXISTS memories_fts; DROP TABLE IF EXISTS jobs; DROP TABLE IF EXISTS cognition_proposals; DROP TABLE IF EXISTS memory_digests; DROP TABLE IF EXISTS memory_grants;');
       snap.exec(`VACUUM INTO '${cleanSnapPath.replace(/'/g, "''")}';`);
       const mirror = fileEntry(stageDir, cleanSnapPath);
       const canonicalFiles = [
         'schema/schema-v1.json', 'identities.jsonl', 'events.jsonl', 'memories.jsonl',
         'constraints.jsonl', 'relations.jsonl', 'changes.jsonl', 'tombstones.jsonl', 'artifacts.jsonl', 'gaps.jsonl',
+        ...DELEGATION_ARCHIVE_FILES,
       ];
       for (const rel of canonicalFiles) files.push(fileEntry(stageDir, path.join(stageDir, rel)));
 
       const manifest: CanonicalArchiveManifest = {
         formatVersion: CANONICAL_FORMAT_VERSION, canonicalSource: 'jsonl',
         dataset_id: dsInfo.datasetId, epoch: dsInfo.epoch, generation_id: dsInfo.generationId, snapshotSeq, createdAt: new Date().toISOString(),
-        counts: { owners: owners.length, sources: sources.length, works: works.length, identities: identityRows.length, events: events.length, memories: memories.length, constraints: constraints.length, relations: relations.length, changes: changes.length, tombstones: tombstones.length, artifacts: artifacts.length, gaps: gaps.length },
+        counts: { owners: owners.length, sources: sources.length, works: works.length, identities: identityRows.length, events: events.length, memories: memories.length, constraints: constraints.length, relations: relations.length, changes: changes.length, tombstones: tombstones.length, artifacts: artifacts.length, gaps: gaps.length, contexts: delCounts.contexts, invocations: delCounts.invocations, capture_owners: delCounts.captureOwners },
         files: files.sort((a, b) => a.path.localeCompare(b.path)), mirror,
       };
       fs.writeFileSync(path.join(stageDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
@@ -116,13 +123,6 @@ export async function exportArchive(store: MemoryCoreStore, outDir: string): Pro
       return manifest;
     } finally { snap.close(); }
   } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
-}
-
-export function exportTombstoneLog(store: MemoryCoreStore, outPath: string): number {
-  const rows = store.db.prepare('SELECT owner_id, key_hash, target_kind, target_id, operation_id, recorded_at FROM tombstones ORDER BY recorded_at ASC').all();
-  fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
-  writeJsonl(outPath, rows);
-  return rows.length;
 }
 
 export function verifyArchive(archiveDir: string): CanonicalVerifyResult {
@@ -146,6 +146,7 @@ export function verifyArchive(archiveDir: string): CanonicalVerifyResult {
     else if (sha256Hex(buf) !== entry.sha256) errors.push(`Checksum mismatch: ${entry.path}`);
   }
   const fileSet = new Set(manifest.files.map((f) => f.path));
+  verifyNoGrantLeakInArchive(resolved, fileSet, errors);
   for (const rel of listRelativeFiles(resolved, 'blobs')) {
     if (!fileSet.has(rel)) errors.push(`Unlisted extra blob file in archive: ${rel}`);
   }
@@ -162,33 +163,7 @@ export function verifyArchive(archiveDir: string): CanonicalVerifyResult {
     if (!fileSet.has(rel) || !fs.existsSync(path.join(resolved, rel))) errors.push(`Missing referenced blob: ${digest}`);
   }
 
-  let mirrorPresent = false;
-  const snapPath = path.join(resolved, 'snapshot.db');
-  if (fs.existsSync(snapPath)) {
-    mirrorPresent = true;
-    if (manifest.mirror) {
-      const buf = fs.readFileSync(snapPath);
-      if (buf.byteLength !== manifest.mirror.bytes) errors.push(`Size mismatch: snapshot.db (expected ${manifest.mirror.bytes}, got ${buf.byteLength})`);
-      else if (sha256Hex(buf) !== manifest.mirror.sha256) errors.push('Checksum mismatch: snapshot.db');
-    }
-    if (errors.length === 0) {
-      const events = readJsonl<Record<string, unknown>>(path.join(resolved, 'events.jsonl'));
-      const memories = readJsonl<Record<string, unknown>>(path.join(resolved, 'memories.jsonl'));
-      const snap = new DatabaseSync(snapPath, { readOnly: true });
-      try {
-        const tables = new Set((snap.prepare(`SELECT name FROM sqlite_master WHERE type='table'`).all() as Array<{ name: string }>).map((t) => t.name));
-        for (const forbidden of ['events_fts', 'memories_fts', 'jobs']) {
-          if (tables.has(forbidden)) errors.push(`Rebuildable table leaked into snapshot.db: ${forbidden}`);
-        }
-        const evCnt = Number((snap.prepare('SELECT COUNT(*) AS c FROM events').get() as { c: number }).c);
-        const memCnt = Number((snap.prepare('SELECT COUNT(*) AS c FROM memories').get() as { c: number }).c);
-        if (evCnt !== events.length) errors.push(`Event count mismatch between jsonl (${events.length}) and snapshot.db (${evCnt})`);
-        if (memCnt !== memories.length) errors.push(`Memory count mismatch between jsonl (${memories.length}) and snapshot.db (${memCnt})`);
-      } finally { snap.close(); }
-    }
-  } else {
-    warnings.push('Optional snapshot.db mirror missing; verified canonical JSONL + blobs');
-  }
+  const mirrorPresent = verifySnapshotMirror(resolved, manifest, errors, warnings);
   return { ok: errors.length === 0, ...base, mirrorPresent, warnings, errors };
 }
 
@@ -230,6 +205,7 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
       }
       const idRows = readJsonl<Record<string, unknown>>(path.join(resolved, 'identities.jsonl'));
       idRows.forEach((row, idx) => importIdentityRow(store, row, idx));
+      importDelegationTables(store, resolved);
       for (const t of tombstones) {
         store.db.prepare('INSERT OR REPLACE INTO tombstones (owner_id, key_hash, target_kind, target_id, operation_id, recorded_at) VALUES (?, ?, ?, ?, ?, ?)')
           .run(String(t.owner_id), String(t.key_hash), String(t.target_kind), String(t.target_id), (t.operation_id ?? null) as string | null, String(t.recorded_at ?? nowIso));
@@ -249,12 +225,13 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
         const deleted = Boolean(ev.deleted_at) || tombSet.has(`${ev.owner_id}|${sha256Hex(`${ev.owner_id}|${ev.source_id}|${ev.source_event_id}`)}`);
         if (deleted) { suppressedTombstones += 1; deletedEventIds.add(String(ev.event_id)); }
         const ext = extractExtensionsWithUnknowns(ev, EVENT_KNOWN_FIELDS, `events.jsonl:${idx + 1}`);
+        const del = extractEventDelegation(ev, ext.extensionsJson, deleted);
         const body = deleted ? null : (ev.body as string | null);
         const isDir = !deleted && body ? (typeof ev.is_directive === 'number' ? ev.is_directive : (isDirectiveEvent(String(ev.kind), body) ? 1 : 0)) : 0;
         store.db.prepare('INSERT OR REPLACE INTO events (event_id, owner_id, source_id, source_event_id, kind, actor, body, content_hash, occurred_at, occurred_tz, recorded_at, seq, deleted_at, metadata_json, is_directive, sensitivity, extensions_json, critical_extensions_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(String(ev.event_id), String(ev.owner_id), String(ev.source_id), String(ev.source_event_id), String(ev.kind), String(ev.actor), body, String(ev.content_hash), String(ev.occurred_at), (ev.occurred_tz ?? null) as string | null, String(ev.recorded_at), Number(ev.seq), deleted ? String(ev.deleted_at ?? nowIso) : null, deleted ? null : ((ev.metadata_json ?? null) as string | null), isDir, normalizeArchiveSensitivity(ev.sensitivity), deleted ? null : ext.extensionsJson, deleted ? null : ext.criticalExtensionsJson);
-        store.db.prepare('INSERT OR REPLACE INTO event_context (event_id, owner_id, conversation_id, turn_id, origin_scope, origin_message_id, work_id, task_id, parent_task_id, mission_id, node_id, attempt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(String(ev.event_id), String(ev.owner_id), (ev.conversation_id ?? null) as string | null, (ev.turn_id ?? null) as string | null, (ev.origin_scope ?? null) as string | null, (ev.origin_message_id ?? null) as string | null, (ev.work_id ?? null) as string | null, (ev.task_id ?? null) as string | null, (ev.parent_task_id ?? null) as string | null, (ev.mission_id ?? null) as string | null, (ev.node_id ?? null) as string | null, (ev.attempt ?? null) as number | null);
+          .run(String(ev.event_id), String(ev.owner_id), String(ev.source_id), String(ev.source_event_id), String(ev.kind), String(ev.actor), body, String(ev.content_hash), String(ev.occurred_at), (ev.occurred_tz ?? null) as string | null, String(ev.recorded_at), Number(ev.seq), deleted ? String(ev.deleted_at ?? nowIso) : null, deleted ? null : ((ev.metadata_json ?? null) as string | null), isDir, normalizeArchiveSensitivity(ev.sensitivity), del.cleanExtensionsJson, deleted ? null : ext.criticalExtensionsJson);
+        store.db.prepare('INSERT OR REPLACE INTO event_context (event_id, owner_id, conversation_id, turn_id, origin_scope, origin_message_id, work_id, task_id, parent_task_id, mission_id, node_id, attempt, root_session_id, context_id, invocation_id, capture_role) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+          .run(String(ev.event_id), String(ev.owner_id), (ev.conversation_id ?? null) as string | null, (ev.turn_id ?? null) as string | null, (ev.origin_scope ?? null) as string | null, (ev.origin_message_id ?? null) as string | null, (ev.work_id ?? null) as string | null, (ev.task_id ?? null) as string | null, (ev.parent_task_id ?? null) as string | null, (ev.mission_id ?? null) as string | null, (ev.node_id ?? null) as string | null, (ev.attempt ?? null) as number | null, del.rootSessionId, del.contextId, del.invocationId, del.captureRole);
         if (!deleted) importedEvents += 1;
       }
       for (const [idx, m] of readJsonl<Record<string, unknown>>(path.join(resolved, 'memories.jsonl')).entries()) {

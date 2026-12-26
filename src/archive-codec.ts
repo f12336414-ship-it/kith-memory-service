@@ -49,6 +49,7 @@ export const EVENT_KNOWN_FIELDS: ReadonlySet<string> = new Set([
   'is_directive', 'sensitivity', 'artifact_ids_json',
   'conversation_id', 'turn_id', 'origin_scope', 'origin_message_id',
   'work_id', 'task_id', 'parent_task_id', 'mission_id', 'node_id', 'attempt',
+  'root_session_id', 'context_id', 'invocation_id', 'capture_role',
 ]);
 
 export const MEMORY_KNOWN_FIELDS: ReadonlySet<string> = new Set([

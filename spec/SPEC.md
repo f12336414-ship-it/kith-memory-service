@@ -196,6 +196,9 @@ A Portable Canonical Bundle is a self-contained directory:
 ├── tombstones.jsonl         # Non-resurrection Tombstone records
 ├── gaps.jsonl               # Unresolved pending relations / import gaps
 ├── constraints.jsonl        # OPTIONAL Harness projection (see §7.2)
+├── contexts.jsonl           # OPTIONAL Delegation/execution context lineage (see §7.3)
+├── invocations.jsonl        # OPTIONAL Invocation hop chain preserving Attach & Fork lineage (see §7.3)
+├── capture_owners.jsonl     # OPTIONAL CaptureOwner stream ownership ledger (see §7.3)
 ├── blobs/
 │   └── <2-hex>/<64-hex>     # Content-addressed blobs for non-deleted artifacts ONLY
 └── snapshot.db              # OPTIONAL rebuildable SQLite mirror (never authoritative)
@@ -212,6 +215,13 @@ A Portable Canonical Bundle is a self-contained directory:
 Kith's `constraints.jsonl` / `constraints` SQLite table is explicitly classified as a **Harness projection / runtime policy extension**, **NOT** one of the 7 core 30-year canonical primitives.
 - A canonical reader MUST validate checksums of `constraints.jsonl` if listed in `manifest.files`, and MAY safely ignore its semantics for archival verification and querying.
 - Long-lived user instructions and rules that matter in 2056 MUST be recorded as Tier 1 `Event` rows and/or Tier 2 `Claim` rows; `constraints` is purely a fast runtime enforcement projection compiled from those events.
+
+### 7.3 Optional Multi-Agent Lineage (`contexts.jsonl`, `invocations.jsonl`, `capture_owners.jsonl`, `delegation.v1`)
+
+To support multi-harness orchestration without breaking Canonical v1.0 compatibility:
+- `contexts.jsonl`, `invocations.jsonl`, and `capture_owners.jsonl` are **optional** archive files. v1.0 bundles that omit them remain 100% valid.
+- Non-deleted `events.jsonl` rows MAY carry execution lineage under optional `extensions["delegation.v1"]` (`root_session_id`, `context_id`, `invocation_id`, `capture_role`). Deleted/forgotten events MUST omit `delegation.v1` so `extensions_json` remains `null` (Oblivion Overrides Extensions).
+- **Short-lived `memory_grants` are strictly operational credentials and MUST NEVER be exported** to any JSONL file (`memory_grants.jsonl` / `grants.jsonl`) or retained inside `snapshot.db`. Every archive restore bumps `epoch` and mints a fresh `generation_id`, invalidating all pre-restore grants.
 
 ---
 

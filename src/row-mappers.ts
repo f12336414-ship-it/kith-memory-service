@@ -1,6 +1,9 @@
 import { normalizeSensitivity } from './sensitivity.js';
 import type { ArtifactRecord, ChangeRecord, EntityKind, EventRecord, MemoryRecord } from './types.js';
 
+export const EVENT_CONTEXT_COLS =
+  'c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt, c.root_session_id, c.context_id, c.invocation_id, c.capture_role';
+
 function parseJsonObj(raw: unknown): Record<string, unknown> | null {
   return typeof raw === 'string' && raw.trim()
     ? (JSON.parse(raw) as Record<string, unknown>)
@@ -86,6 +89,10 @@ export function mapEventRow(r: Record<string, unknown>): EventRecord {
       missionId: typeof r.mission_id === 'string' ? r.mission_id : undefined,
       nodeId: typeof r.node_id === 'string' ? r.node_id : undefined,
       attempt: typeof r.attempt === 'number' ? r.attempt : undefined,
+      rootSessionId: typeof r.root_session_id === 'string' ? r.root_session_id : undefined,
+      contextId: typeof r.context_id === 'string' ? r.context_id : undefined,
+      invocationId: typeof r.invocation_id === 'string' ? r.invocation_id : undefined,
+      captureRole: typeof r.capture_role === 'string' ? r.capture_role : undefined,
     },
   };
 }

@@ -10,6 +10,7 @@ export type MemoryStatus = 'active' | 'superseded' | 'withdrawn';
 export type MemoryBasis = 'user_explicit' | 'verified_receipt' | 'model_inferred';
 export type EngineStatus = 'ok' | 'lagging' | 'quarantined' | 'offline';
 export type Role = SensitivityRole;
+export type DelegationMode = 'root' | 'attached' | 'delegated';
 export type EntityKind = 'event' | 'memory' | 'artifact' | 'identity';
 export type IngestMode = 'live' | 'backfill';
 export { type Sensitivity, SENSITIVITY_LEVELS };
@@ -44,28 +45,26 @@ export function assertSupportedCriticalExtensions(ext: Record<string, unknown> |
   }
 }
 
+export interface GrantAuthInfo {
+  grantId: string; parentGrantId: string | null; mode: DelegationMode;
+  rootSessionId: string; contextId: string; invocationId: string;
+  allowedScopes: string[]; allowedTools: string[];
+  canWrite: boolean; canDelegate: boolean; maxDepth: number;
+  expiresAt: string; principalId: string;
+}
+
 export interface AuthContext {
-  ownerId: string;
-  role: Role;
-  sourceId?: string;
-  workId?: string;
-  grantedEventIds?: string[];
-  grantedArtifactIds?: string[];
-  restrictedNoPrivate?: boolean;
-  allowedSensitivities?: Sensitivity[];
+  ownerId: string; role: Role; sourceId?: string; workId?: string;
+  grantedEventIds?: string[]; grantedArtifactIds?: string[];
+  restrictedNoPrivate?: boolean; allowedSensitivities?: Sensitivity[];
+  grant?: GrantAuthInfo;
 }
 
 export interface EventContext {
-  conversationId?: string;
-  turnId?: string;
-  originScope?: string;
-  originMessageId?: string;
-  workId?: string;
-  taskId?: string;
-  parentTaskId?: string;
-  missionId?: string;
-  nodeId?: string;
-  attempt?: number;
+  conversationId?: string; turnId?: string; originScope?: string; originMessageId?: string;
+  workId?: string; taskId?: string; parentTaskId?: string; missionId?: string;
+  nodeId?: string; attempt?: number;
+  rootSessionId?: string; contextId?: string; invocationId?: string; captureRole?: string;
 }
 
 export interface RelationInput {

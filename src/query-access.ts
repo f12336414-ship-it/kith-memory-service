@@ -28,7 +28,19 @@ export function canReadSensitivity(
 }
 
 export function canReadWork(auth: AuthContext, scope: string | undefined | null, sensitivity: Sensitivity = 'private'): boolean {
-  return canRoleReadAccess(auth.role, auth.workId, auth.allowedSensitivities, auth.restrictedNoPrivate, scope, sensitivity);
+  if (auth.restrictedNoPrivate) return false;
+  const scopes = auth.grant?.allowedScopes;
+  if (!scopes || scopes.includes('*')) {
+    return canRoleReadAccess(auth.role, auth.workId, auth.allowedSensitivities, auth.restrictedNoPrivate, scope, sensitivity);
+  }
+  const sens = normalizeSensitivity(sensitivity);
+  if (!getEffectiveSensitivities(auth).includes(sens)) return false;
+  const recComp = normalizeCompartment(scope);
+  if (recComp === null) {
+    if (isPrivilegedReader(auth) && (scopes.includes('global') || scopes.includes('main'))) return true;
+    return sens === 'public';
+  }
+  return scopes.includes(recComp);
 }
 
 export function canReadEvent(
@@ -44,11 +56,94 @@ export function canReadEvent(
 }
 
 export function canReadMemoryRecord(auth: AuthContext, m: Pick<MemoryRecord, 'appliesTo' | 'sensitivity'>): boolean {
-  return canRoleReadAccess(auth.role, auth.workId, auth.allowedSensitivities, auth.restrictedNoPrivate, m.appliesTo, m.sensitivity);
+  return canReadWork(auth, m.appliesTo, m.sensitivity);
 }
 
 export function canReadEventRecord(auth: AuthContext, ev: EventRecord): boolean {
   return canReadEvent(auth, ev.eventId, ev.context?.workId, ev.sensitivity);
+}
+
+export function buildMemoryScopeClause(auth: AuthContext, workHint?: string): { sql: string; params: string[] } {
+  const hintComp = normalizeCompartment(workHint);
+  const scopes = auth.grant?.allowedScopes;
+  if (scopes && !scopes.includes('*')) {
+    const allowedComps = [...new Set(scopes.map(normalizeCompartment).filter((c): c is string => c !== null))];
+    const allowGlobalPriv = isPrivilegedReader(auth) && (scopes.includes('global') || scopes.includes('main'));
+    const globalSql = allowGlobalPriv
+      ? "m.applies_to IN ('global', 'main')"
+      : "(m.applies_to IN ('global', 'main') AND m.sensitivity = 'public')";
+    if (workHint) {
+      if (hintComp === null) return { sql: `AND ${globalSql}`, params: [] };
+      if (allowedComps.includes(hintComp)) return { sql: `AND (${globalSql} OR m.applies_to = ?)`, params: [hintComp] };
+      return { sql: `AND ${globalSql}`, params: [] };
+    }
+    if (allowedComps.length > 0) {
+      const ph = allowedComps.map(() => '?').join(', ');
+      return { sql: `AND (${globalSql} OR m.applies_to IN (${ph}))`, params: allowedComps };
+    }
+    return { sql: `AND ${globalSql}`, params: [] };
+  }
+  if (isPrivilegedReader(auth)) {
+    if (!workHint) return { sql: '', params: [] };
+    if (hintComp === null) return { sql: "AND m.applies_to IN ('global', 'main')", params: [] };
+    return { sql: "AND m.applies_to IN ('global', 'main', ?)", params: [hintComp] };
+  }
+  const authComp = normalizeCompartment(auth.workId);
+  const publicGlobal = "(m.applies_to IN ('global', 'main') AND m.sensitivity = 'public')";
+  if (authComp && (!workHint || hintComp === authComp)) {
+    return { sql: `AND (${publicGlobal} OR m.applies_to = ?)`, params: [authComp] };
+  }
+  return { sql: `AND ${publicGlobal}`, params: [] };
+}
+
+export function buildEventScopeClause(auth: AuthContext, workHint?: string): { sql: string; params: string[] } {
+  let baseSql = '';
+  const baseParams: string[] = [];
+  const hintComp = normalizeCompartment(workHint);
+  const publicNull = "((c.work_id IS NULL OR c.work_id IN ('', 'main', 'global')) AND e.sensitivity = 'public')";
+  const scopes = auth.grant?.allowedScopes;
+
+  if (scopes && !scopes.includes('*')) {
+    const allowedComps = [...new Set(scopes.map(normalizeCompartment).filter((c): c is string => c !== null))];
+    const allowGlobalPriv = isPrivilegedReader(auth) && (scopes.includes('global') || scopes.includes('main'));
+    const globalSql = allowGlobalPriv ? "(c.work_id IS NULL OR c.work_id IN ('', 'main', 'global'))" : publicNull;
+    if (workHint) {
+      if (hintComp === null) baseSql = globalSql;
+      else if (allowedComps.includes(hintComp)) { baseSql = 'c.work_id = ?'; baseParams.push(hintComp); }
+      else baseSql = '0';
+    } else if (allowedComps.length > 0) {
+      const ph = allowedComps.map(() => '?').join(', ');
+      baseSql = `(${globalSql} OR c.work_id IN (${ph}))`;
+      baseParams.push(...allowedComps);
+    } else {
+      baseSql = globalSql;
+    }
+  } else if (isPrivilegedReader(auth)) {
+    if (workHint) {
+      baseSql = hintComp === null ? "(c.work_id IS NULL OR c.work_id IN ('', 'main', 'global'))" : 'c.work_id = ?';
+      if (hintComp !== null) baseParams.push(hintComp);
+    } else {
+      return { sql: '', params: [] };
+    }
+  } else {
+    const authComp = normalizeCompartment(auth.workId);
+    if (workHint) {
+      if (hintComp === null) baseSql = publicNull;
+      else if (authComp && hintComp === authComp) { baseSql = 'c.work_id = ?'; baseParams.push(authComp); }
+      else baseSql = '0';
+    } else if (authComp) {
+      baseSql = `(${publicNull} OR c.work_id = ?)`;
+      baseParams.push(authComp);
+    } else {
+      baseSql = publicNull;
+    }
+  }
+
+  const granted = [...new Set((auth.grantedEventIds ?? []).filter((id) => typeof id === 'string' && id.length > 0))];
+  if (granted.length === 0) return { sql: `AND (${baseSql})`, params: baseParams };
+  const placeholders = granted.map(() => '?').join(', ');
+  if (baseSql === '0') return { sql: `AND e.event_id IN (${placeholders})`, params: granted };
+  return { sql: `AND (${baseSql} OR e.event_id IN (${placeholders}))`, params: [...baseParams, ...granted] };
 }
 
 export function canReadArtifact(
@@ -72,7 +167,8 @@ export function canReadArtifact(
   if (linked.length > 0 && !linked.every((l) => eff.includes(normalizeSensitivity(l.sensitivity)))) {
     return false;
   }
-  if (isPrivilegedReader(auth)) return true;
+  const hasScopedGrant = Boolean(auth.grant && !auth.grant.allowedScopes.includes('*'));
+  if (isPrivilegedReader(auth) && !hasScopedGrant) return true;
   if (auth.grantedArtifactIds?.includes(artifactId)) return true;
   if (linked.length === 0) {
     return artSens === 'public' && eff.includes('public');
@@ -86,13 +182,11 @@ export function canUseSidecarReflect(
   sidecarEgressPolicy?: EngineEgressPolicy
 ): boolean {
   if (auth.restrictedNoPrivate || !isPrivilegedReader(auth)) return false;
+  if (auth.grant && !auth.grant.allowedScopes.includes('*')) return false;
   const callerSens = getEffectiveSensitivities(auth);
   const sidecarSens = normalizeSensitivityList(sidecarEgressPolicy?.allowedSensitivities) ?? [...ALL_SENSITIVITIES];
   if (sidecarSens.every((s) => callerSens.includes(s))) return true;
-  // Explicit allowlist narrowing always skips sidecar.reflect (fail closed).
   if (auth.allowedSensitivities?.length) return false;
-  // For default privileged roles (e.g. supervisor-reader without explicit 'sensitive' grant),
-  // block sidecar.reflect whenever the owner has any live record outside callerSens.
   if (callerSens.length === 0) return false;
   const ph = callerSens.map(() => '?').join(', ');
   const hasEv = store.db.prepare(

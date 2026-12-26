@@ -10,6 +10,7 @@ import {
   type ReflectRequest, type ReflectResponse, runSidecarWithBudget,
   sidecarRankScore, synthesizeLocalReflection, traceProvenanceFromStore,
 } from './query-helpers.js';
+import { EVENT_CONTEXT_COLS } from './row-mappers.js';
 import type { SidecarCallStatus, SidecarEngineAdapter, SidecarTelemetryTracker } from './sidecar.js';
 import { mapEventRow, type MemoryCoreStore } from './store.js';
 import { buildFtsMatchQuery, buildFtsOrQuery } from './tokenizer.js';
@@ -210,7 +211,7 @@ export class MemoryQueryEngine {
     let anchorId = parsedCursor?.eventId ?? null;
     const cmp = order === 'ASC' ? '>' : '<';
     const stmt = this.store.db.prepare(
-      `SELECT e.*, c.conversation_id, c.turn_id, c.origin_scope, c.origin_message_id, c.work_id, c.task_id, c.parent_task_id, c.mission_id, c.node_id, c.attempt
+      `SELECT e.*, ${EVENT_CONTEXT_COLS}
        FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id
        WHERE e.owner_id = ? AND e.deleted_at IS NULL AND e.seq <= ?
          AND (? IS NULL OR e.occurred_at >= ?) AND (? IS NULL OR e.occurred_at <= ?)

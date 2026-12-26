@@ -18,6 +18,7 @@ from typing import Any
 
 SUPPORTED_MAJOR_VERSION = 1
 SUPPORTED_CRITICAL_EXTENSIONS: frozenset[str] = frozenset()
+KNOWN_OPTIONAL_EXTENSIONS: frozenset[str] = frozenset({"delegation.v1"})
 CANONICAL_SENSITIVITIES: frozenset[str] = frozenset({"public", "private", "sensitive"})
 LEGACY_SENSITIVITY_MAP: dict[str, str] = {"work": "private"}
 SEMVER_RE = re.compile(
@@ -25,6 +26,7 @@ SEMVER_RE = re.compile(
     r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
 )
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+FORBIDDEN_GRANT_FILES = ("memory_grants.jsonl", "grants.jsonl")
 JSONL_FILES = (
     "identities.jsonl",
     "events.jsonl",
@@ -35,6 +37,9 @@ JSONL_FILES = (
     "tombstones.jsonl",
     "gaps.jsonl",
     "constraints.jsonl",
+    "contexts.jsonl",
+    "invocations.jsonl",
+    "capture_owners.jsonl",
 )
 
 
@@ -153,7 +158,9 @@ def inspect_extensions(
             if err:
                 errors.append(err)
             elif parsed:
-                unknown_optional.update(parsed.keys())
+                for key in parsed.keys():
+                    if key not in KNOWN_OPTIONAL_EXTENSIONS:
+                        unknown_optional.add(key)
 
     for crit_field in ("critical_extensions_json", "critical_extensions"):
         if crit_field in obj:
@@ -322,6 +329,10 @@ def verify_bundle(archive_dir: Path) -> dict[str, Any]:
             )
         elif not isinstance(expected_sha, str) or sha256_bytes(raw_bytes) != expected_sha.lower():
             errors.append(f"SHA-256 mismatch for {rel}")
+
+    for forbidden in FORBIDDEN_GRANT_FILES:
+        if forbidden in listed_paths or (resolved / forbidden).exists():
+            errors.append(f"Short-lived operational grant file must never be exported: {forbidden}")
 
     blobs_dir = resolved / "blobs"
     if blobs_dir.exists():

@@ -44,6 +44,7 @@ export function archiveFileEntry(rootDir: string, fullPath: string): ArchiveFile
 const ARCHIVE_JSONL_FILES = [
   'identities.jsonl', 'events.jsonl', 'memories.jsonl', 'constraints.jsonl',
   'relations.jsonl', 'changes.jsonl', 'tombstones.jsonl', 'artifacts.jsonl', 'gaps.jsonl',
+  'contexts.jsonl', 'invocations.jsonl', 'capture_owners.jsonl',
 ];
 
 export function listRelativeFiles(rootDir: string, subDir: string): string[] {
@@ -111,6 +112,13 @@ export function buildTombstoneCheckpoint(store: MemoryCoreStore): TombstoneCheck
     maxSeq: Number(maxSeqRow.s),
     chainHash: computeTombstoneChainHash(rows),
   };
+}
+
+export function exportTombstoneLog(store: MemoryCoreStore, outPath: string): number {
+  const rows = store.db.prepare('SELECT owner_id, key_hash, target_kind, target_id, operation_id, recorded_at FROM tombstones ORDER BY recorded_at ASC').all();
+  fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+  writeJsonl(outPath, rows);
+  return rows.length;
 }
 
 export function exportTombstoneCheckpoint(store: MemoryCoreStore, checkpointPath: string): TombstoneCheckpoint {

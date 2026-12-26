@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { migrateDelegationV3 } from './delegation-schema.js';
 import {
   type ClaimAccessSource,
   deriveClaimAccess,
@@ -263,4 +264,5 @@ export function applySchemaMigrations(db: DatabaseSync): void {
 
   db.exec('CREATE INDEX IF NOT EXISTS idx_events_owner_directive ON events(owner_id, is_directive, seq DESC);');
   migrateSensitivityV2(db);
+  migrateDelegationV3(db);
 }
