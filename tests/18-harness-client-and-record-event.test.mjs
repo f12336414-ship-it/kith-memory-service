@@ -229,9 +229,9 @@ test('sync-harnesses parsers extract user/assistant turns and ignore thinking/de
 
     const codexParsed = parseCodexSessionFile(codexFile);
     assert.equal(codexParsed.events.length, 2);
-    assert.equal(codexParsed.events[0].sourceEventId, 'codex:cx_123:line:3:user');
+    assert.equal(codexParsed.events[0].sourceEventId, 'codex:cx_123:ts:2026-12-26T02:00:02.000Z:t1:user');
     assert.equal(codexParsed.events[0].body, '查一下 PostgreSQL 迁移');
-    assert.equal(codexParsed.events[1].sourceEventId, 'codex:cx_123:line:5:assistant');
+    assert.equal(codexParsed.events[1].sourceEventId, 'codex:cx_123:ts:2026-12-26T02:00:05.000Z:t1:assistant');
     assert.equal(codexParsed.events[1].body, '建议继续保留 SQLite 主库。');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

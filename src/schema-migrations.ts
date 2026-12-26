@@ -263,6 +263,8 @@ export function applySchemaMigrations(db: DatabaseSync): void {
   ensureColumn(db, 'memory_digests', digCols, 'compartment', 'TEXT');
 
   db.exec('CREATE INDEX IF NOT EXISTS idx_events_owner_directive ON events(owner_id, is_directive, seq DESC);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_event_context_canonical_turn ON event_context(owner_id, conversation_id, turn_id);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_event_context_canonical_msg ON event_context(owner_id, conversation_id, origin_message_id);');
   migrateSensitivityV2(db);
   migrateDelegationV3(db);
 }

@@ -20,6 +20,7 @@ import {
 } from './archive-helpers.js';
 import { bumpDatasetEpoch, getDatasetInfo } from './dataset-lineage.js';
 import { isDirectiveEvent } from './directives.js';
+import { isArchivedEventTombstoned } from './event-identity.js';
 import { EVENT_CONTEXT_COLS } from './row-mappers.js';
 import { SCHEMA_VERSION } from './schema.js';
 import { MemoryCoreStore } from './store.js';
@@ -222,7 +223,7 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
         } else suppressedTombstones += 1;
       }
       for (const [idx, ev] of readJsonl<Record<string, unknown>>(path.join(resolved, 'events.jsonl')).entries()) {
-        const deleted = Boolean(ev.deleted_at) || tombSet.has(`${ev.owner_id}|${sha256Hex(`${ev.owner_id}|${ev.source_id}|${ev.source_event_id}`)}`);
+        const deleted = Boolean(ev.deleted_at) || isArchivedEventTombstoned(ev, tombSet);
         if (deleted) { suppressedTombstones += 1; deletedEventIds.add(String(ev.event_id)); }
         const ext = extractExtensionsWithUnknowns(ev, EVENT_KNOWN_FIELDS, `events.jsonl:${idx + 1}`);
         const del = extractEventDelegation(ev, ext.extensionsJson, deleted);

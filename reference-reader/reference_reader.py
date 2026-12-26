@@ -236,12 +236,74 @@ def build_tombstone_set(tombstones: list[dict[str, Any]]) -> set[tuple[str, str]
     return out
 
 
+CHAT_STREAM_KINDS: frozenset[str] = frozenset({
+    "chat.user",
+    "chat.assistant",
+    "user_message",
+    "assistant_reply",
+    "assistant_note",
+    "message.user",
+    "message.assistant",
+})
+
+
+def _norm_id_part(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    trimmed = value.strip()
+    return trimmed if trimmed else None
+
+
+def _norm_occurred_at_utc(value: Any) -> str | None:
+    raw = _norm_id_part(value)
+    if not raw:
+        return None
+    try:
+        dt = parse_iso_utc(raw)
+        return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+    except Exception:
+        return raw
+
+
+def _norm_utterance_body(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.replace("\r\n", "\n").strip()
+    return normalized if normalized else None
+
+
 def is_event_tombstoned(ev: dict[str, Any], tomb_set: set[tuple[str, str]]) -> bool:
     owner_id = str(ev.get("owner_id", ""))
     source_id = str(ev.get("source_id", ""))
     source_event_id = str(ev.get("source_event_id", ""))
     key_hash = sha256_text(f"{owner_id}|{source_id}|{source_event_id}")
-    return (owner_id, key_hash) in tomb_set
+    if (owner_id, key_hash) in tomb_set:
+        return True
+    conv_id = _norm_id_part(ev.get("conversation_id"))
+    actor_raw = _norm_id_part(ev.get("actor"))
+    if not conv_id or not actor_raw:
+        return False
+    actor = actor_raw.lower()
+    origin_msg_id = _norm_id_part(ev.get("origin_message_id"))
+    if origin_msg_id:
+        msg_hash = sha256_text(f"{owner_id}|canonical_msg|{conv_id}|{origin_msg_id}|{actor}")
+        if (owner_id, msg_hash) in tomb_set:
+            return True
+    turn_id = _norm_id_part(ev.get("turn_id"))
+    if turn_id:
+        kind_raw = (_norm_id_part(ev.get("kind")) or "chat").lower()
+        channel = "chat" if kind_raw in CHAT_STREAM_KINDS else kind_raw
+        turn_hash = sha256_text(f"{owner_id}|canonical_turn|{conv_id}|{turn_id}|{actor}|{channel}")
+        if (owner_id, turn_hash) in tomb_set:
+            return True
+    norm_at = _norm_occurred_at_utc(ev.get("occurred_at"))
+    norm_body = _norm_utterance_body(ev.get("body"))
+    if norm_at and norm_body:
+        body_hash = sha256_text(norm_body)
+        utt_hash = sha256_text(f"{owner_id}|canonical_utterance|{conv_id}|{norm_at}|{actor}|{body_hash}")
+        if (owner_id, utt_hash) in tomb_set:
+            return True
+    return False
 
 
 def is_claim_tombstoned(claim: dict[str, Any], tomb_set: set[tuple[str, str]]) -> bool:

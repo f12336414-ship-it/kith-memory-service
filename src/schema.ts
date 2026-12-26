@@ -232,6 +232,8 @@ CREATE TABLE IF NOT EXISTS identities (
 CREATE INDEX IF NOT EXISTS idx_events_owner_occurred ON events(owner_id, occurred_at, event_id);
 CREATE INDEX IF NOT EXISTS idx_events_owner_seq ON events(owner_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_owner_source_key ON events(owner_id, source_id, source_event_id);
+CREATE INDEX IF NOT EXISTS idx_event_context_canonical_turn ON event_context(owner_id, conversation_id, turn_id);
+CREATE INDEX IF NOT EXISTS idx_event_context_canonical_msg ON event_context(owner_id, conversation_id, origin_message_id);
 CREATE INDEX IF NOT EXISTS idx_memories_owner_status ON memories(owner_id, status, applies_to);
 CREATE INDEX IF NOT EXISTS idx_memories_owner_subject ON memories(owner_id, subject_key, revision);
 CREATE INDEX IF NOT EXISTS idx_constraints_owner_scope ON constraints(owner_id, status, applies_to, seq DESC);

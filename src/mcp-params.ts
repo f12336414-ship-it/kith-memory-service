@@ -147,8 +147,10 @@ function parseOneEvent(raw: Record<string, unknown>, auth: AuthContext, label: s
     context: {
       conversationId: optString(raw, 'conversation_id'),
       turnId: optString(raw, 'turn_id'),
+      originMessageId: optString(raw, 'origin_message_id'),
       workId,
       originScope: optString(raw, 'origin_scope') ?? auth.sourceId ?? 'main',
+      ...(optString(raw, 'capture_role') ? { captureRole: optString(raw, 'capture_role') } : {}),
       ...trustedLineage,
     },
     ...(optRecord(raw, 'metadata') ? { metadata: optRecord(raw, 'metadata') } : {}),

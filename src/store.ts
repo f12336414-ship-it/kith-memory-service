@@ -6,6 +6,7 @@ import { bindEventArtifactDigestsInTx, validateEventArtifactDigestsInTx } from '
 import { materializeConstraintsInTx } from './constraints.js';
 import { bumpDatasetEpoch, type DatasetInfo, getDatasetInfo } from './dataset-lineage.js';
 import { isDirectiveEvent } from './directives.js';
+import { eventKeyHash, findCanonicalDuplicateInTx, isEventTombstonedInTx } from './event-identity.js';
 import {
   getIdentity, type IdentityInput, type IdentityListFilter, type IdentityRecord,
   listIdentities, mergeIdentity, resolveCanonicalIdentityId, splitIdentity, upsertIdentity,
@@ -21,11 +22,8 @@ import {
   type MemoryCorrectionInput, type MemoryInput, type MemoryRecord, type RelationInput,
 } from './types.js';
 
+export { eventKeyHash };
 export interface AppendEventsOptions { pendingTtlMs?: number; ingestMode?: IngestMode; materializeConstraints?: boolean; }
-
-export function eventKeyHash(ownerId: string, sourceId: string, sourceEventId: string): string {
-  return sha256Hex(`${ownerId}|${sourceId}|${sourceEventId}`);
-}
 
 export class MemoryCoreStore {
   readonly db: DatabaseSync;
@@ -145,10 +143,22 @@ export class MemoryCoreStore {
       const now = new Date().toISOString();
       const expiresAt = new Date(Date.now() + pendingTtlMs).toISOString();
       const results: AppendEventResult[] = [];
+      const dedupWithArtifacts = (sourceEventId: string, eventId: string, existingSeq: number, digests?: readonly string[]): AppendEventResult => {
+        const valErr = validateEventArtifactDigestsInTx(this, ownerId, digests);
+        if (valErr) return { sourceEventId, status: 'missing_artifact', eventId, error: valErr };
+        const { error: bindErr, boundArtifactIds } = bindEventArtifactDigestsInTx(this, ownerId, eventId, digests, now);
+        if (bindErr) return { sourceEventId, status: 'missing_artifact', eventId, error: bindErr };
+        if (boundArtifactIds.length > 0) {
+          const attachSeq = this.nextSeq(ownerId);
+          this.recordChange(ownerId, attachSeq, 'event', eventId, 'event_artifacts_attached', null, null, now);
+          this.enqueueJob(ownerId, 'event', eventId, null, 'index_event', now);
+          return { sourceEventId, status: 'deduplicated', eventId, seq: attachSeq };
+        }
+        return { sourceEventId, status: 'deduplicated', eventId, seq: existingSeq };
+      };
       for (let i = 0; i < items.length; i += 1) {
         const item = items[i];
-        const keyHash = eventKeyHash(ownerId, sourceId, item.sourceEventId);
-        if (this.db.prepare('SELECT 1 FROM tombstones WHERE owner_id = ? AND key_hash = ?').get(ownerId, keyHash)) {
+        if (isEventTombstonedInTx(this.db, ownerId, sourceId, item)) {
           results.push({ sourceEventId: item.sourceEventId, status: 'tombstoned' }); continue;
         }
         const contentHash = sha256Hex(stableStringify({
@@ -164,22 +174,13 @@ export class MemoryCoreStore {
           if (existing.content_hash !== contentHash) {
             results.push({ sourceEventId: item.sourceEventId, status: 'conflict', eventId: existing.event_id, error: 'Same source_event_id with different content' });
           } else {
-            const valErr = validateEventArtifactDigestsInTx(this, ownerId, item.artifactDigests);
-            if (valErr) {
-              results.push({ sourceEventId: item.sourceEventId, status: 'missing_artifact', eventId: existing.event_id, error: valErr });
-            } else {
-              const { error: bindErr, boundArtifactIds } = bindEventArtifactDigestsInTx(this, ownerId, existing.event_id, item.artifactDigests, now);
-              if (bindErr) results.push({ sourceEventId: item.sourceEventId, status: 'missing_artifact', eventId: existing.event_id, error: bindErr });
-              else if (boundArtifactIds.length > 0) {
-                const attachSeq = this.nextSeq(ownerId);
-                this.recordChange(ownerId, attachSeq, 'event', existing.event_id, 'event_artifacts_attached', null, null, now);
-                this.enqueueJob(ownerId, 'event', existing.event_id, null, 'index_event', now);
-                results.push({ sourceEventId: item.sourceEventId, status: 'deduplicated', eventId: existing.event_id, seq: attachSeq });
-              } else {
-                results.push({ sourceEventId: item.sourceEventId, status: 'deduplicated', eventId: existing.event_id, seq: Number(existing.seq) });
-              }
-            }
+            results.push(dedupWithArtifacts(item.sourceEventId, existing.event_id, Number(existing.seq), item.artifactDigests));
           }
+          continue;
+        }
+        const canonicalDup = findCanonicalDuplicateInTx(this.db, ownerId, item);
+        if (canonicalDup) {
+          results.push(dedupWithArtifacts(item.sourceEventId, canonicalDup.event_id, canonicalDup.seq, item.artifactDigests));
           continue;
         }
         const artErr = validateEventArtifactDigestsInTx(this, ownerId, item.artifactDigests);

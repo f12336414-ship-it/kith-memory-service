@@ -55,7 +55,11 @@ Canonical v1.0 defines exactly **seven** core primitives. All timestamps MUST be
   - `manifest.files[].sha256` and `tombstones.key_hash` MUST use 64-character lowercase hex.
   - Content hashes (`events.content_hash`) SHOULD use `sha256:<64-hex>` or bare `<64-hex>`; readers normalize by stripping an optional `sha256:` prefix and lowercasing before comparison.
 - **Tombstone Key Hash Preimages** (matching Kith `services/memory` v1):
-  - Event: `sha256(f"{owner_id}|{source_id}|{source_event_id}")`
+  - Event (primary): `sha256(f"{owner_id}|{source_id}|{source_event_id}")`
+  - Event (optional canonical stream aliases for cross-source anti-resurrection when `conversation_id` and `actor` are present):
+    - Origin message: `sha256(f"{owner_id}|canonical_msg|{conversation_id}|{origin_message_id}|{actor_lower}")`
+    - Stream turn: `sha256(f"{owner_id}|canonical_turn|{conversation_id}|{turn_id}|{actor_lower}|{stream_channel}")`
+    - Conversation utterance: `sha256(f"{owner_id}|canonical_utterance|{conversation_id}|{occurred_at_utc_ms}|{actor_lower}|{sha256(normalized_body)}")`
   - Claim (whole entity): `sha256(f"{owner_id}|memory|{memory_id}")`
   - Claim (single revision): `sha256(f"{owner_id}|memory|{memory_id}|r{revision}")`
   - Artifact: `sha256(f"{owner_id}|artifact|{bare_digest_hex}")`

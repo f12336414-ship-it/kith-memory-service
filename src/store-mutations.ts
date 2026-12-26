@@ -1,5 +1,6 @@
 import type { BlobStore } from './blob-store.js';
 import { withdrawConstraintsForEvents } from './constraints.js';
+import { computeEventTombstoneHashes, findCanonicalSiblingEventIdsInTx } from './event-identity.js';
 import {
   correctMemoryNoTx,
   createMemoryNoTx,
@@ -45,6 +46,12 @@ function collectAffectedEvents(store: ForgetStorePort, ownerId: string, rootEven
       if (!seen.has(row.from_id)) {
         seen.add(row.from_id);
         queue.push(row.from_id);
+      }
+    }
+    for (const sibId of findCanonicalSiblingEventIdsInTx(store.db, ownerId, cur)) {
+      if (!seen.has(sibId)) {
+        seen.add(sibId);
+        queue.push(sibId);
       }
     }
   }
@@ -94,20 +101,38 @@ export function forgetSourceInTx(store: ForgetStorePort, ownerId: string, req: F
       if (root) {
         const eventsToRemove: string[] = [];
         for (const eid of collectAffectedEvents(store, ownerId, root.event_id)) {
-          const ev = store.db.prepare('SELECT source_id, source_event_id FROM events WHERE owner_id = ? AND event_id = ?')
-            .get(ownerId, eid) as { source_id: string; source_event_id: string } | undefined;
+          const ev = store.db.prepare(
+            `SELECT e.source_id, e.source_event_id, e.kind, e.actor, e.body, e.occurred_at,
+                    c.conversation_id, c.turn_id, c.origin_message_id
+             FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id
+             WHERE e.owner_id = ? AND e.event_id = ?`
+          ).get(ownerId, eid) as Record<string, unknown> | undefined;
           if (!ev) continue;
           affectedEventIds.push(eid);
-          const keyHash = sha256Hex(`${ownerId}|${ev.source_id}|${ev.source_event_id}`);
-          tombstoneHashes.push(keyHash);
+          const hashes = computeEventTombstoneHashes({
+            ownerId,
+            sourceId: ev.source_id as string,
+            sourceEventId: ev.source_event_id as string,
+            kind: ev.kind as string,
+            actor: ev.actor as string,
+            body: ev.body as string | null,
+            occurredAt: ev.occurred_at as string,
+            conversationId: ev.conversation_id as string | null,
+            turnId: ev.turn_id as string | null,
+            originMessageId: ev.origin_message_id as string | null,
+          });
+          const primaryHash = hashes[0] ?? sha256Hex(`${ownerId}|${String(ev.source_id)}|${String(ev.source_event_id)}`);
           store.db.prepare('UPDATE events SET body = NULL, metadata_json = NULL, extensions_json = NULL, critical_extensions_json = NULL, deleted_at = ? WHERE owner_id = ? AND event_id = ?').run(now, ownerId, eid);
           store.db.prepare('DELETE FROM events_fts WHERE owner_id = ? AND event_id = ?').run(ownerId, eid);
-          store.db.prepare('INSERT OR REPLACE INTO tombstones (owner_id, key_hash, target_kind, target_id, operation_id, recorded_at) VALUES (?, ?, ?, ?, ?, ?)')
-            .run(ownerId, keyHash, 'event', eid, req.operationId, now);
+          const insTomb = store.db.prepare('INSERT OR REPLACE INTO tombstones (owner_id, key_hash, target_kind, target_id, operation_id, recorded_at) VALUES (?, ?, ?, ?, ?, ?)');
+          for (const h of hashes) {
+            if (!tombstoneHashes.includes(h)) tombstoneHashes.push(h);
+            insTomb.run(ownerId, h, 'event', eid, req.operationId, now);
+          }
           const arts = store.db.prepare(`SELECT to_id FROM relations WHERE owner_id = ? AND from_kind = 'event' AND from_id = ? AND to_kind = 'artifact'`).all(ownerId, eid) as Array<{ to_id: string }>;
           for (const a of arts) candidateArtifactIds.add(a.to_id);
           const seq = store.nextSeq(ownerId);
-          store.recordChange(ownerId, seq, 'event', eid, 'event_deleted', null, keyHash, now);
+          store.recordChange(ownerId, seq, 'event', eid, 'event_deleted', null, primaryHash, now);
           eventsToRemove.push(eid);
         }
         const affectedSet = new Set(affectedEventIds);

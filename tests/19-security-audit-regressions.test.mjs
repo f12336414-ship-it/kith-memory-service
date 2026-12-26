@@ -383,9 +383,9 @@ test('P1 #3 & P2: sync-harnesses trailing partial line, --limit partial cursor, 
     assert.equal(partialCx.events.length, 1);
     assert.equal(partialCx.lastParsedLine, 2);
 
-    // Complete file, then sync with --limit 1 twice without changing mtime/size.
+    // Complete file, then sync with --apply and --limit 1 twice without changing mtime/size.
     fs.writeFileSync(transcript, [line1, line2, line3].join('\n') + '\n');
-    const r1 = await runSyncCli(['--harness', 'agy', '--base-url', daemon.url, '--env-file', envFile, '--state-file', stateFile, '--agy-root', agyRoot, '--limit', '1']);
+    const r1 = await runSyncCli(['--apply', '--harness', 'agy', '--base-url', daemon.url, '--env-file', envFile, '--state-file', stateFile, '--agy-root', agyRoot, '--limit', '1']);
     assert.equal(r1.status, 0, r1.stderr);
     const s1 = JSON.parse(r1.stdout).results[0];
     assert.equal(s1.sent, 1);
@@ -397,7 +397,7 @@ test('P1 #3 & P2: sync-harnesses trailing partial line, --limit partial cursor, 
     assert.equal(stAfter1.files[transcript].partial, true);
     assert.equal(stAfter1.files[transcript].syncedLines, 1);
 
-    const r2 = await runSyncCli(['--harness', 'agy', '--base-url', daemon.url, '--env-file', envFile, '--state-file', stateFile, '--agy-root', agyRoot]);
+    const r2 = await runSyncCli(['--apply', '--harness', 'agy', '--base-url', daemon.url, '--env-file', envFile, '--state-file', stateFile, '--agy-root', agyRoot]);
     assert.equal(r2.status, 0, r2.stderr);
     const s2 = JSON.parse(r2.stdout).results[0];
     assert.equal(s2.sent, 2);
@@ -406,16 +406,19 @@ test('P1 #3 & P2: sync-harnesses trailing partial line, --limit partial cursor, 
     assert.equal(stAfter2.files[transcript].partial, false);
     assert.equal(stAfter2.files[transcript].syncedLines, 3);
 
-    // Rotation with same size & different first line resets startLine=0 and detects conflict count.
+    // Rotation with same size & different first line resets startLine=0, detects conflict, and exits non-zero.
     const rotatedLine1 = JSON.stringify({ step_index: 1, type: 'USER_INPUT', created_at: '2026-12-26T01:00:00Z', content: 'ROTATED 1' });
     const rotatedLine2 = JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-12-26T01:00:10Z', content: 'third complete' });
     const rotatedLine3 = JSON.stringify({ step_index: 3, type: 'USER_INPUT', created_at: '2026-12-26T01:00:20Z', content: 'after rotation' });
     fs.writeFileSync(transcript, [rotatedLine1, rotatedLine2, rotatedLine3].join('\n') + '\n');
-    const r3 = await runSyncCli(['--harness', 'agy', '--base-url', daemon.url, '--env-file', envFile, '--state-file', stateFile, '--agy-root', agyRoot]);
-    assert.equal(r3.status, 0, r3.stderr);
-    const s3 = JSON.parse(r3.stdout).results[0];
+    const r3 = await runSyncCli(['--apply', '--harness', 'agy', '--base-url', daemon.url, '--env-file', envFile, '--state-file', stateFile, '--agy-root', agyRoot]);
+    assert.equal(r3.status, 2, r3.stderr);
+    const p3 = JSON.parse(r3.stdout);
+    assert.equal(p3.ok, false);
+    const s3 = p3.results[0];
     assert.equal(s3.conflicts, 1);
     assert.ok(s3.inserted >= 1);
+    assert.equal(p3.pendingConflicts.length, 1);
   } finally {
     await daemon.stop();
     fs.rmSync(workDir, { recursive: true, force: true });
