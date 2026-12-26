@@ -1,21 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
-  classifyActionCategory,
-  classifyEnforcement,
-  extractTopicTokens,
-  hasTopicOverlap,
-  isDirectiveEvent,
-  isGlobalScopeStatement,
-  isPermissiveStatement,
-  isRestrictiveDirective,
-  PLATFORM_ALIASES,
-  resolveDirectivePolarity,
-  scopesCompatible,
-  splitExclusionClause,
-  textMentionsAlias,
+  classifyActionCategory, classifyEnforcement, extractTopicTokens, hasTopicOverlap,
+  isDirectiveEvent, isGlobalScopeStatement, isPermissiveStatement, isRestrictiveDirective,
+  PLATFORM_ALIASES, resolveDirectivePolarity, scopesCompatible, splitExclusionClause, textMentionsAlias,
 } from './directives.js';
-import type { AuthContext, ConstraintActionCategory, ConstraintEnforcement, ConstraintRecord, EntityKind, Sensitivity } from './types.js';
+import { effectiveAllowedSensitivities, normalizeSensitivity } from './sensitivity.js';
+import type {
+  AuthContext, ConstraintActionCategory, ConstraintEnforcement, ConstraintRecord, EntityKind, IngestMode,
+} from './types.js';
 
 interface MemoryCoreStore {
   readonly db: DatabaseSync;
@@ -24,6 +17,19 @@ interface MemoryCoreStore {
 }
 
 const GENERIC_SCOPE_TOKENS = new Set(['work', 'ws', 'ops', 'default', 'main', 'global', 'project', 'task', '内容', '运营', '热点', '雷达', '管理', '助手']);
+const ENFORCEMENT_RANK: Readonly<Record<ConstraintEnforcement, number>> = { allow: 1, require_approval: 2, forbid: 3 };
+
+function enforcementRank(raw: unknown, polarity?: unknown): number {
+  if (raw === 'forbid' || raw === 'require_approval' || raw === 'allow') return ENFORCEMENT_RANK[raw];
+  return polarity === 'allow' ? 1 : 3;
+}
+
+function compareOccurredAt(a: string, b: string): number {
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  if (!Number.isNaN(ta) && !Number.isNaN(tb)) return ta - tb;
+  return a < b ? -1 : (a > b ? 1 : 0);
+}
 
 function parseExcludedScopes(raw: unknown): string[] {
   if (typeof raw !== 'string' || !raw.trim()) return [];
@@ -121,9 +127,7 @@ function matchScopesInText(
   }
   for (const [plat, aliases] of Object.entries(PLATFORM_ALIASES)) {
     if (matchedPlatforms.has(plat) || plat === 'email') continue;
-    if (aliases.some((a) => textMentionsAlias(fragment, a))) {
-      matched.add(`ws:${plat}-ops`);
-    }
+    if (aliases.some((a) => textMentionsAlias(fragment, a))) matched.add(`ws:${plat}-ops`);
   }
   return [...matched];
 }
@@ -144,8 +148,7 @@ export function resolveDirectiveTargets(
   if (excludedScopes.length > 0) {
     return {
       targets: explicitInMain.length > 0 && !isGlobalScopeStatement(mainText) && !/其他|其余/.test(mainText)
-        ? explicitInMain
-        : ['global'],
+        ? explicitInMain : ['global'],
       excludedScopes,
     };
   }
@@ -164,17 +167,14 @@ export function resolveTargetScopesForDirective(
   return resolveDirectiveTargets(db, ownerId, originWorkId, body).targets;
 }
 
+export interface MaterializeConstraintOpts { actor?: string; ingestMode?: IngestMode; }
+
 export function materializeConstraintsInTx(
-  store: MemoryCoreStore,
-  ownerId: string,
-  eventId: string,
-  workId: string | undefined | null,
-  kind: string,
-  body: string,
-  seq: number,
-  occurredAt: string,
-  nowIso: string
+  store: MemoryCoreStore, ownerId: string, eventId: string, workId: string | undefined | null,
+  kind: string, body: string, seq: number, occurredAt: string, nowIso: string, opts?: MaterializeConstraintOpts
 ): void {
+  if (opts?.ingestMode === 'backfill' || kind === 'assistant_note') return;
+  if (opts?.actor !== undefined && opts.actor !== 'user') return;
   if (!isDirectiveEvent(kind, body)) return;
   const polarity = resolveDirectivePolarity(body);
   if (!polarity) return;
@@ -184,16 +184,27 @@ export function materializeConstraintsInTx(
   if (tokens.size === 0 && actionCategory === 'general') return;
 
   const enforcement = classifyEnforcement(summary, polarity);
+  const newRank = enforcementRank(enforcement, polarity);
   const actionKey = [...tokens].sort().slice(0, 6).join('|') || actionCategory;
   const { targets, excludedScopes } = resolveDirectiveTargets(store.db, ownerId, workId, body);
   for (const appliesTo of targets) {
     const existing = store.db.prepare(
-      `SELECT constraint_id, summary, action_category, version FROM constraints WHERE owner_id = ? AND status = 'active' AND applies_to = ?`
-    ).all(ownerId, appliesTo) as Array<{ constraint_id: string; summary: string; action_category: string; version: number }>;
+      `SELECT constraint_id, summary, action_category, version, occurred_at, enforcement, polarity FROM constraints WHERE owner_id = ? AND status = 'active' AND applies_to = ?`
+    ).all(ownerId, appliesTo) as Array<{
+      constraint_id: string; summary: string; action_category: string;
+      version: number; occurred_at: string; enforcement: string; polarity: string;
+    }>;
     const overlapping = existing.filter((row) =>
       (actionCategory !== 'general' && row.action_category === actionCategory)
       || hasTopicOverlap(extractTopicTokens(row.summary), tokens)
     );
+    const blockedByNewerOrStricter = overlapping.some((prev) => {
+      const cmp = compareOccurredAt(occurredAt, prev.occurred_at);
+      if (cmp < 0) return true;
+      if (cmp === 0) return newRank <= enforcementRank(prev.enforcement, prev.polarity);
+      return false;
+    });
+    if (blockedByNewerOrStricter) continue;
     let nextVersion = 1;
     for (const prev of overlapping) {
       nextVersion = Math.max(nextVersion, Number(prev.version) + 1);
@@ -213,9 +224,10 @@ export function materializeConstraintsInTx(
   }
   for (const excluded of excludedScopes) {
     const prevRows = store.db.prepare(
-      `SELECT constraint_id, summary, action_category FROM constraints WHERE owner_id = ? AND status = 'active' AND polarity = 'forbid' AND applies_to = ?`
-    ).all(ownerId, excluded) as Array<{ constraint_id: string; summary: string; action_category: string }>;
+      `SELECT constraint_id, summary, action_category, occurred_at FROM constraints WHERE owner_id = ? AND status = 'active' AND polarity = 'forbid' AND applies_to = ?`
+    ).all(ownerId, excluded) as Array<{ constraint_id: string; summary: string; action_category: string; occurred_at: string }>;
     for (const prev of prevRows) {
+      if (compareOccurredAt(occurredAt, prev.occurred_at) <= 0) continue;
       if ((actionCategory !== 'general' && prev.action_category === actionCategory) || hasTopicOverlap(extractTopicTokens(prev.summary), tokens)) {
         store.db.prepare(`UPDATE constraints SET status = 'superseded' WHERE owner_id = ? AND constraint_id = ?`).run(ownerId, prev.constraint_id);
       }
@@ -240,14 +252,10 @@ export function listApplicableActiveConstraints(
   const rows = store.db.prepare(
     `SELECT c.*, e.sensitivity AS source_sensitivity FROM constraints c
      LEFT JOIN events e ON e.owner_id = c.owner_id AND e.event_id = c.source_event_id
-     WHERE c.owner_id = ? AND c.status = 'active' ${scopeClause} ORDER BY c.seq DESC`
+     WHERE c.owner_id = ? AND c.status = 'active' ${scopeClause} ORDER BY c.occurred_at DESC, c.seq DESC`
   ).all(...params) as Array<Record<string, unknown>>;
-  const allowed = auth.allowedSensitivities;
-  const allowedRows = rows.filter((r) => {
-    const s = (typeof r.source_sensitivity === 'string' ? r.source_sensitivity : null) as Sensitivity | null;
-    if (allowed?.length && !allowed.includes(s ?? 'private')) return false;
-    return !(auth.role === 'work-scoped-reader' && s === 'sensitive');
-  });
+  const effSens = effectiveAllowedSensitivities(auth.role, auth.allowedSensitivities);
+  const allowedRows = rows.filter((r) => effSens.includes(normalizeSensitivity(r.source_sensitivity)));
   const filtered = allowedRows.map(mapConstraintRow).filter((c) => {
     if (c.appliesTo === 'global' && callerWork && c.excludedScopes.includes(callerWork)) return false;
     if (auth.role === 'work-scoped-reader') {
@@ -257,10 +265,7 @@ export function listApplicableActiveConstraints(
     return true;
   });
   const limit = opts?.limit;
-  if (limit !== undefined && limit > 0 && filtered.length > limit) {
-    return filtered.slice(0, limit);
-  }
-  return filtered;
+  return limit !== undefined && limit > 0 && filtered.length > limit ? filtered.slice(0, limit) : filtered;
 }
 
 export function constraintConflictsWithStatement(

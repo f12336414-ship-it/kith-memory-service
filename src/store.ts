@@ -17,9 +17,11 @@ import { mapArtifactRow, mapChangeRow, mapEventRow, mapMemoryRow } from './row-m
 import {
   type AppendEventResult, type ArtifactInput, type ArtifactRecord, assertSupportedCriticalExtensions,
   assertValidSensitivity, type ChangeRecord, type EngineState, type EntityKind, type EventInput,
-  type EventRecord, type ForgetRequest, type ForgetResult, MemoryError,
+  type EventRecord, type ForgetRequest, type ForgetResult, type IngestMode, MemoryError,
   type MemoryCorrectionInput, type MemoryInput, type MemoryRecord, type RelationInput,
 } from './types.js';
+
+export interface AppendEventsOptions { pendingTtlMs?: number; ingestMode?: IngestMode; materializeConstraints?: boolean; }
 
 export function eventKeyHash(ownerId: string, sourceId: string, sourceEventId: string): string {
   return sha256Hex(`${ownerId}|${sourceId}|${sourceEventId}`);
@@ -72,9 +74,10 @@ export class MemoryCoreStore {
   }
   ensureOwner(ownerId: string): void {
     const now = new Date().toISOString();
+    const { generationId } = getDatasetInfo(this.db);
     this.db.prepare('INSERT OR IGNORE INTO owners (owner_id, created_at) VALUES (?, ?)').run(ownerId, now);
     this.db.prepare('INSERT OR IGNORE INTO owner_seq (owner_id, last_seq) VALUES (?, 0)').run(ownerId);
-    this.db.prepare('INSERT OR IGNORE INTO engine_state (owner_id, indexed_through, extracted_through, engine_status, updated_at) VALUES (?, 0, 0, ?, ?)').run(ownerId, 'ok', now);
+    this.db.prepare('INSERT OR IGNORE INTO engine_state (owner_id, indexed_through, extracted_through, engine_status, generation_id, updated_at) VALUES (?, 0, 0, ?, ?, ?)').run(ownerId, 'ok', generationId, now);
   }
   registerSource(ownerId: string, sourceId: string, label?: string): void {
     this.ensureOwner(ownerId);
@@ -128,18 +131,22 @@ export class MemoryCoreStore {
     const row = this.db.prepare('SELECT * FROM artifacts WHERE owner_id = ? AND artifact_id = ?').get(ownerId, artifactId) as Record<string, unknown> | undefined;
     return row ? mapArtifactRow(row) : null;
   }
-  appendEvents(ownerId: string, sourceId: string, items: readonly EventInput[], pendingTtlMs = 7 * 86_400_000): AppendEventResult[] {
-    for (const item of items) {
+  appendEvents(ownerId: string, sourceId: string, items: readonly EventInput[], ttlOrOpts: number | AppendEventsOptions = 7 * 86_400_000): AppendEventResult[] {
+    const pendingTtlMs = typeof ttlOrOpts === 'number' ? ttlOrOpts : (ttlOrOpts.pendingTtlMs ?? 7 * 86_400_000);
+    const batchMode: IngestMode = typeof ttlOrOpts === 'number' ? 'live' : (ttlOrOpts.ingestMode ?? 'live');
+    const allowConstraints = typeof ttlOrOpts === 'number' ? true : (ttlOrOpts.materializeConstraints !== false);
+    const normalizedSens = items.map((item) => {
       assertSupportedCriticalExtensions(item.criticalExtensions);
-      assertValidSensitivity(item.sensitivity);
-    }
+      return assertValidSensitivity(item.sensitivity);
+    });
     return this.tx(() => {
       this.ensureOwner(ownerId);
       this.registerSource(ownerId, sourceId);
       const now = new Date().toISOString();
       const expiresAt = new Date(Date.now() + pendingTtlMs).toISOString();
       const results: AppendEventResult[] = [];
-      for (const item of items) {
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
         const keyHash = eventKeyHash(ownerId, sourceId, item.sourceEventId);
         if (this.db.prepare('SELECT 1 FROM tombstones WHERE owner_id = ? AND key_hash = ?').get(ownerId, keyHash)) {
           results.push({ sourceEventId: item.sourceEventId, status: 'tombstoned' }); continue;
@@ -147,7 +154,7 @@ export class MemoryCoreStore {
         const contentHash = sha256Hex(stableStringify({
           kind: item.kind, actor: item.actor, body: item.body, occurredAt: item.occurredAt,
           context: item.context ?? null, metadata: item.metadata ?? null,
-          ...(item.sensitivity !== undefined ? { sensitivity: item.sensitivity } : {}),
+          ...(item.sensitivity !== undefined ? { sensitivity: normalizedSens[i] } : {}),
           ...(item.extensions !== undefined ? { extensions: item.extensions } : {}),
           ...(item.criticalExtensions !== undefined ? { criticalExtensions: item.criticalExtensions } : {}),
         }));
@@ -179,8 +186,10 @@ export class MemoryCoreStore {
         if (artErr) { results.push({ sourceEventId: item.sourceEventId, status: 'missing_artifact', error: artErr }); continue; }
         const eventId = `evt_${randomUUID()}`;
         const seq = this.nextSeq(ownerId);
-        const isDir = isDirectiveEvent(item.kind, item.body) ? 1 : 0;
-        const sensitivity = item.sensitivity ?? (item.context?.workId && item.context.workId !== 'main' ? 'work' : 'private');
+        const effMode: IngestMode = item.ingestMode ?? batchMode;
+        const canDirect = allowConstraints && effMode !== 'backfill' && item.kind !== 'assistant_note' && item.actor === 'user';
+        const isDir = canDirect && isDirectiveEvent(item.kind, item.body) ? 1 : 0;
+        const sensitivity = normalizedSens[i] ?? 'private';
         const extJson = item.extensions ? JSON.stringify(item.extensions) : null;
         const critJson = item.criticalExtensions ? JSON.stringify(item.criticalExtensions) : null;
         this.db.prepare(
@@ -199,7 +208,7 @@ export class MemoryCoreStore {
         bindEventArtifactDigestsInTx(this, ownerId, eventId, item.artifactDigests, now);
         this.attachRelationsInTx(ownerId, eventId, item.relations ?? [], now, expiresAt);
         this.resolvePendingForEventInTx(ownerId, sourceId, item.sourceEventId, eventId, now);
-        if (isDir === 1) materializeConstraintsInTx(this, ownerId, eventId, ctx?.workId, item.kind, item.body, seq, item.occurredAt, now);
+        if (isDir === 1) materializeConstraintsInTx(this, ownerId, eventId, ctx?.workId, item.kind, item.body, seq, item.occurredAt, now, { actor: item.actor, ingestMode: effMode });
         this.recordChange(ownerId, seq, 'event', eventId, 'event_added', null, null, now);
         this.enqueueJob(ownerId, 'event', eventId, null, 'index_event', now);
         results.push({ sourceEventId: item.sourceEventId, status: 'inserted', eventId, seq });
@@ -229,15 +238,11 @@ export class MemoryCoreStore {
     }
   }
   reconcileExpiredPendingRelations(ownerId: string, nowIso = new Date().toISOString()): number {
-    return Number(this.db.prepare(
-      `UPDATE pending_relations SET status = 'expired' WHERE owner_id = ? AND status = 'pending' AND expires_at <= ?`
-    ).run(ownerId, nowIso).changes ?? 0);
+    return Number(this.db.prepare(`UPDATE pending_relations SET status = 'expired' WHERE owner_id = ? AND status = 'pending' AND expires_at <= ?`).run(ownerId, nowIso).changes ?? 0);
   }
   createMemory(ownerId: string, input: MemoryInput): MemoryRecord { return createMemoryInTx(this, ownerId, input); }
   correctMemory(ownerId: string, input: MemoryCorrectionInput): MemoryRecord { return correctMemoryInTx(this, ownerId, input); }
-  withdrawMemory(ownerId: string, memoryId: string, expectedRevision: number, reason?: string): MemoryRecord {
-    return withdrawMemoryInTx(this, ownerId, memoryId, expectedRevision, reason);
-  }
+  withdrawMemory(ownerId: string, memoryId: string, expectedRevision: number, reason?: string): MemoryRecord { return withdrawMemoryInTx(this, ownerId, memoryId, expectedRevision, reason); }
   forgetSource(ownerId: string, req: ForgetRequest): ForgetResult { return forgetSourceInTx(this, ownerId, req); }
   getEngineState(ownerId: string): EngineState {
     this.ensureOwner(ownerId);
@@ -245,14 +250,16 @@ export class MemoryCoreStore {
     return {
       ownerId: String(row.owner_id), indexedThrough: Number(row.indexed_through),
       extractedThrough: Number(row.extracted_through), engineStatus: String(row.engine_status) as EngineState['engineStatus'],
+      generationId: typeof row.generation_id === 'string' ? row.generation_id : null,
       updatedAt: String(row.updated_at),
     };
   }
-  setEngineState(ownerId: string, patch: Partial<Pick<EngineState, 'indexedThrough' | 'extractedThrough' | 'engineStatus'>>): EngineState {
+  setEngineState(ownerId: string, patch: Partial<Pick<EngineState, 'indexedThrough' | 'extractedThrough' | 'engineStatus' | 'generationId'>>): EngineState {
     const cur = this.getEngineState(ownerId);
     const now = new Date().toISOString();
-    this.db.prepare(`UPDATE engine_state SET indexed_through = ?, extracted_through = ?, engine_status = ?, updated_at = ? WHERE owner_id = ?`)
-      .run(patch.indexedThrough ?? cur.indexedThrough, patch.extractedThrough ?? cur.extractedThrough, patch.engineStatus ?? cur.engineStatus, now, ownerId);
+    const genId = patch.generationId !== undefined ? patch.generationId : (cur.generationId ?? getDatasetInfo(this.db).generationId);
+    this.db.prepare(`UPDATE engine_state SET indexed_through = ?, extracted_through = ?, engine_status = ?, generation_id = ?, updated_at = ? WHERE owner_id = ?`)
+      .run(patch.indexedThrough ?? cur.indexedThrough, patch.extractedThrough ?? cur.extractedThrough, patch.engineStatus ?? cur.engineStatus, genId, now, ownerId);
     return this.getEngineState(ownerId);
   }
   listChanges(ownerId: string, afterSeq = 0, limit = 100): ChangeRecord[] {

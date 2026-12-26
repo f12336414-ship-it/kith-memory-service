@@ -54,22 +54,26 @@ test('Auto-extraction evolves rules, schedules, decisions, and core docs while s
     assert.equal(store.getEngineState(owner).extractedThrough, maxEventSeq);
     assert.equal(store.getEngineState(owner).indexedThrough, 0, 'extraction must stay decoupled from sidecar indexedThrough');
 
-    // Verify publish rule evolved to rev 3 (allow -> forbid -> allow)
+    // Verify publish rule evolved to rev 3 (allow -> forbid -> allow) and stayed private/global (never widened from main:private to worker compartment)
     const ruleRevs = store.db.prepare(
-      `SELECT revision, value, status FROM memories WHERE owner_id = ? AND kind = 'rule' AND applies_to = 'work_csdn_ops' ORDER BY revision ASC`
+      `SELECT revision, value, status, applies_to, sensitivity FROM memories WHERE owner_id = ? AND kind = 'rule' AND subject_key = 'policy:publish:work_csdn_ops' ORDER BY revision ASC`
     ).all(owner);
     assert.equal(ruleRevs.length, 3);
     assert.equal(ruleRevs[0].status, 'superseded');
     assert.equal(ruleRevs[1].status, 'superseded');
     assert.equal(ruleRevs[2].status, 'active');
+    assert.equal(ruleRevs[2].applies_to, 'global');
+    assert.equal(ruleRevs[2].sensitivity, 'private');
     assert.match(ruleRevs[2].value, /允许/);
 
     // Verify schedule evolved to 20:00
     const sched = store.db.prepare(
-      `SELECT revision, value FROM memories WHERE owner_id = ? AND kind = 'schedule' AND status = 'active' AND applies_to = 'work_csdn_ops'`
+      `SELECT revision, value, applies_to, sensitivity FROM memories WHERE owner_id = ? AND kind = 'schedule' AND status = 'active' AND subject_key = 'schedule:publish:work_csdn_ops'`
     ).all(owner);
     assert.equal(sched.length, 1);
     assert.equal(sched[0].revision, 2);
+    assert.equal(sched[0].applies_to, 'global');
+    assert.equal(sched[0].sensitivity, 'private');
     assert.match(sched[0].value, /20:00/);
 
     // Verify decision evolved to SQLite rev 2 and idempotent re-mention kept rev 2 with 2 source events

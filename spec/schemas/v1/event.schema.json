@@ -55,7 +55,8 @@
       "pattern": "^(sha256:)?[0-9a-f]{64}$"
     },
     "sensitivity": {
-      "enum": ["public", "work", "private", "sensitive"]
+      "enum": ["public", "private", "sensitive"],
+      "description": "Orthogonal 3-level sensitivity. Legacy v1.0 archives containing 'work' normalize to 'private' on read."
     },
     "occurred_at": {
       "type": "string",

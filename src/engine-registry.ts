@@ -10,6 +10,7 @@ export interface EngineConsumerRecord {
   consumerId: string;
   datasetId: string;
   epoch: number;
+  generationId: string;
   engineName: string;
   engineVersion: string;
   role: EngineConsumerRole;
@@ -25,6 +26,7 @@ export interface RegisterEngineConsumerInput {
   consumerId: string;
   datasetId: string;
   epoch: number;
+  generationId?: string;
   engineName: string;
   engineVersion?: string;
   role: EngineConsumerRole;
@@ -41,6 +43,7 @@ export function ensureEngineConsumerSchema(db: DatabaseSync): void {
       consumer_id TEXT NOT NULL,
       dataset_id TEXT NOT NULL,
       epoch INTEGER NOT NULL,
+      generation_id TEXT NOT NULL DEFAULT '',
       engine_name TEXT NOT NULL,
       engine_version TEXT NOT NULL,
       role TEXT NOT NULL CHECK (role IN ('primary', 'shadow', 'rollback_ready', 'retired')),
@@ -52,6 +55,10 @@ export function ensureEngineConsumerSchema(db: DatabaseSync): void {
       PRIMARY KEY (owner_id, consumer_id)
     );
   `);
+  const cols = (db.prepare('PRAGMA table_info(engine_consumers)').all() as Array<{ name: string }>).map((c) => c.name);
+  if (!cols.includes('generation_id')) {
+    db.exec(`ALTER TABLE engine_consumers ADD COLUMN generation_id TEXT NOT NULL DEFAULT '';`);
+  }
 }
 
 function mapConsumerRow(r: Record<string, unknown>): EngineConsumerRecord {
@@ -60,6 +67,7 @@ function mapConsumerRow(r: Record<string, unknown>): EngineConsumerRecord {
     consumerId: String(r.consumer_id),
     datasetId: String(r.dataset_id),
     epoch: Number(r.epoch),
+    generationId: typeof r.generation_id === 'string' ? r.generation_id : '',
     engineName: String(r.engine_name),
     engineVersion: String(r.engine_version),
     role: String(r.role) as EngineConsumerRole,
@@ -77,16 +85,18 @@ export function registerEngineConsumer(db: DatabaseSync, input: RegisterEngineCo
   const engineVersion = input.engineVersion ?? '1.0.0';
   const status = input.status ?? 'catching_up';
   const cursorSeq = Math.max(0, Math.trunc(input.cursorSeq ?? 0));
+  const generationId = input.generationId ?? '';
   const capsJson = JSON.stringify(input.capabilities ?? {});
   const egressJson = JSON.stringify(input.egressPolicy ?? DEFAULT_LOCAL_EGRESS_POLICY);
   db.prepare(
     `INSERT INTO engine_consumers (
-       owner_id, consumer_id, dataset_id, epoch, engine_name, engine_version,
+       owner_id, consumer_id, dataset_id, epoch, generation_id, engine_name, engine_version,
        role, status, cursor_seq, capabilities_json, egress_policy_json, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(owner_id, consumer_id) DO UPDATE SET
        dataset_id = excluded.dataset_id,
        epoch = excluded.epoch,
+       generation_id = excluded.generation_id,
        engine_name = excluded.engine_name,
        engine_version = excluded.engine_version,
        role = excluded.role,
@@ -96,7 +106,7 @@ export function registerEngineConsumer(db: DatabaseSync, input: RegisterEngineCo
        egress_policy_json = excluded.egress_policy_json,
        updated_at = excluded.updated_at`
   ).run(
-    input.ownerId, input.consumerId, input.datasetId, input.epoch,
+    input.ownerId, input.consumerId, input.datasetId, input.epoch, generationId,
     input.engineName, engineVersion, input.role, status, cursorSeq,
     capsJson, egressJson, now
   );
@@ -126,7 +136,8 @@ export function updateConsumerCursor(
   cursorSeq: number,
   datasetId?: string,
   epoch?: number,
-  status?: EngineConsumerStatus
+  status?: EngineConsumerStatus,
+  generationId?: string
 ): EngineConsumerRecord | null {
   ensureEngineConsumerSchema(db);
   const existing = getEngineConsumer(db, ownerId, consumerId);
@@ -134,12 +145,13 @@ export function updateConsumerCursor(
   const now = new Date().toISOString();
   db.prepare(
     `UPDATE engine_consumers
-     SET cursor_seq = ?, dataset_id = ?, epoch = ?, status = ?, updated_at = ?
+     SET cursor_seq = ?, dataset_id = ?, epoch = ?, generation_id = ?, status = ?, updated_at = ?
      WHERE owner_id = ? AND consumer_id = ?`
   ).run(
     Math.max(0, Math.trunc(cursorSeq)),
     datasetId ?? existing.datasetId,
     epoch ?? existing.epoch,
+    generationId ?? existing.generationId,
     status ?? existing.status,
     now,
     ownerId,
@@ -182,15 +194,17 @@ export function markStaleEpochConsumers(
   db: DatabaseSync,
   ownerId: string,
   datasetId: string,
-  epoch: number
+  epoch: number,
+  generationId?: string
 ): number {
   ensureEngineConsumerSchema(db);
   const now = new Date().toISOString();
+  const gen = generationId ?? '';
   const res = db.prepare(
     `UPDATE engine_consumers
      SET status = 'needs_rebuild', updated_at = ?
      WHERE owner_id = ? AND role != 'retired' AND status != 'needs_rebuild'
-       AND (dataset_id != ? OR epoch != ?)`
-  ).run(now, ownerId, datasetId, epoch);
+       AND (dataset_id != ? OR epoch != ? OR (? != '' AND generation_id != ?))`
+  ).run(now, ownerId, datasetId, epoch, gen, gen);
   return Number(res.changes ?? 0);
 }

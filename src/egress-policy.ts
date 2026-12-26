@@ -1,4 +1,4 @@
-import type { Sensitivity } from './types.js';
+import { normalizeSensitivity, normalizeSensitivityList, type Sensitivity } from './sensitivity.js';
 
 export interface EngineEgressPolicy {
   trustZone: 'local' | 'cloud';
@@ -8,7 +8,7 @@ export interface EngineEgressPolicy {
 }
 
 export interface EgressItem {
-  sensitivity?: Sensitivity;
+  sensitivity?: Sensitivity | 'work';
   scope?: string | null;
   deleted?: boolean;
 }
@@ -20,7 +20,7 @@ export interface EgressDecision {
 
 export const DEFAULT_LOCAL_EGRESS_POLICY: EngineEgressPolicy = Object.freeze({
   trustZone: 'local',
-  allowedSensitivities: Object.freeze(['public', 'work', 'private', 'sensitive']) as unknown as Sensitivity[],
+  allowedSensitivities: Object.freeze(['public', 'private', 'sensitive']) as unknown as Sensitivity[],
   denyDeleted: true,
 });
 
@@ -34,8 +34,9 @@ export function evaluateEgress(policy: EngineEgressPolicy, item: EgressItem): Eg
   if (item.deleted === true && policy.denyDeleted) {
     return { allowed: false, reason: 'deleted' };
   }
-  const sensitivity: Sensitivity = item.sensitivity ?? 'private';
-  if (!policy.allowedSensitivities.includes(sensitivity)) {
+  const sensitivity: Sensitivity = normalizeSensitivity(item.sensitivity);
+  const allowed = normalizeSensitivityList(policy.allowedSensitivities) ?? [];
+  if (!allowed.includes(sensitivity)) {
     return { allowed: false, reason: `sensitivity_${sensitivity}_denied_${policy.trustZone}` };
   }
   if (policy.allowedScopes !== undefined) {

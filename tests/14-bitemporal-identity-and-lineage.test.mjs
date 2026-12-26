@@ -303,7 +303,7 @@ test('Attachment CDC, sensitivity defaults, extensions/criticalExtensions, obliv
         context: { workId: 'main' },
       },
     ]);
-    assert.equal(store.getEventById(owner, eWork.eventId).sensitivity, 'work');
+    assert.equal(store.getEventById(owner, eWork.eventId).sensitivity, 'private');
     assert.deepEqual(store.getEventById(owner, eWork.eventId).extensions, { vendor: 'x', version: 2 });
     assert.equal(store.getEventById(owner, ePriv.eventId).sensitivity, 'private');
 
@@ -346,7 +346,8 @@ test('Attachment CDC, sensitivity defaults, extensions/criticalExtensions, obliv
       validFrom: '2026-01-01T00:00:00.000Z', sourceEventIds: [eWork.eventId],
       metadata: { note: 'sensitive note' }, extensions: { custom: 'yes' },
     });
-    assert.equal(mWork.sensitivity, 'work');
+    assert.equal(mWork.sensitivity, 'private');
+    assert.equal(mWork.appliesTo, 'work_alpha');
     assert.deepEqual(mWork.extensions, { custom: 'yes' });
     const mPriv = store.createMemory(owner, {
       memoryId: 'mem_priv', kind: 'fact', subjectKey: 'k2', subject: 's2', value: 'v2',

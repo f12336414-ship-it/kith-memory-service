@@ -6,6 +6,7 @@ import {
   type ActiveKeyHint,
   loadActiveSubjectKeyHints,
   normalizeCognitionSubjectKey,
+  resolveCognitionEgressPolicy,
 } from './cognition-keys.js';
 import type {
   CognitionMetadata,
@@ -14,6 +15,7 @@ import type {
   MemoryCandidateKind,
 } from './cognition-types.js';
 import { verifyCognitionCandidate } from './cognition-verifier.js';
+import { type EngineEgressPolicy, evaluateEgress } from './egress-policy.js';
 import {
   type MemoryExtractorAdapter,
   type MemoryExtractorContext,
@@ -47,7 +49,7 @@ const COGNITION_SYSTEM_PROMPT = [
 
 export class OpenAICompatibleCognitionExtractor implements MemoryExtractorAdapter {
   readonly version: string;
-  private readonly baseUrl: string;
+  readonly baseUrl: string;
   private readonly model: string;
   private readonly apiKey?: string;
   private readonly timeoutMs: number;
@@ -145,6 +147,7 @@ export interface HybridMemoryExtractorOptions {
   primary?: MemoryExtractorAdapter;
   cognition?: OpenAICompatibleCognitionExtractor;
   mode?: CognitionMode;
+  egressPolicy?: EngineEgressPolicy;
 }
 
 export class HybridMemoryExtractor implements MemoryExtractorAdapter {
@@ -152,12 +155,16 @@ export class HybridMemoryExtractor implements MemoryExtractorAdapter {
   private readonly primary: MemoryExtractorAdapter;
   private readonly cognition?: OpenAICompatibleCognitionExtractor;
   private readonly mode: CognitionMode;
+  private readonly egressPolicy?: EngineEgressPolicy;
   private readonly pendingErrors = new Map<string, string>();
 
   constructor(opts: HybridMemoryExtractorOptions = {}) {
     this.primary = opts.primary ?? new RuleBasedMemoryExtractor();
     this.cognition = opts.cognition;
     this.mode = opts.mode ?? (opts.cognition ? 'shadow' : 'rule_only');
+    this.egressPolicy = opts.cognition
+      ? resolveCognitionEgressPolicy(opts.cognition.baseUrl, opts.egressPolicy)
+      : opts.egressPolicy;
     this.version = this.cognition && this.mode !== 'rule_only'
       ? `${this.primary.version}+${this.cognition.version}:${this.mode}`
       : this.primary.version;
@@ -182,7 +189,11 @@ export class HybridMemoryExtractor implements MemoryExtractorAdapter {
 
     let llmCandidates: ExtractedMemoryCandidate[];
     try {
-      const existingKeys = loadActiveSubjectKeyHints(ctx.store, ctx.ownerId, event.context?.workId);
+      const policy = this.egressPolicy;
+      if (policy && !evaluateEgress(policy, { sensitivity: event.sensitivity, scope: event.context?.workId ?? 'global', deleted: Boolean(event.deletedAt) }).allowed) {
+        return primaryCandidates;
+      }
+      const existingKeys = loadActiveSubjectKeyHints(ctx.store, ctx.ownerId, event.context?.workId, 30, policy);
       llmCandidates = await this.cognition.extract(event, { existingKeys });
       this.pendingErrors.delete(event.eventId);
     } catch (err) {

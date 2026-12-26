@@ -1,4 +1,5 @@
 import { getDatasetInfo } from './dataset-lineage.js';
+import { normalizeSensitivity } from './sensitivity.js';
 import type { MemoryCoreStore } from './store.js';
 import type { EntityKind, Sensitivity } from './types.js';
 
@@ -12,6 +13,7 @@ export interface ChangeFeedEntry {
   seq: number;
   datasetId: string;
   epoch: number;
+  generationId: string;
   operation: string;
   targetKind: EntityKind;
   targetId: string;
@@ -32,6 +34,7 @@ export interface ChangeFeedEntry {
 export interface ChangeFeedPage {
   datasetId: string;
   epoch: number;
+  generationId: string;
   entries: ChangeFeedEntry[];
   nextSeq: number;
   hasMore: boolean;
@@ -49,7 +52,7 @@ export interface RebuildBatchItem {
 }
 
 function parseSensitivity(raw: unknown): Sensitivity {
-  return raw === 'public' || raw === 'work' || raw === 'private' || raw === 'sensitive' ? raw : 'private';
+  return normalizeSensitivity(raw);
 }
 
 function loadOutgoingRelations(
@@ -69,6 +72,7 @@ function hydrateChangeEntry(
   ownerId: string,
   datasetId: string,
   epoch: number,
+  generationId: string,
   row: Record<string, unknown>
 ): ChangeFeedEntry {
   const seq = Number(row.seq);
@@ -80,7 +84,7 @@ function hydrateChangeEntry(
   const recordedAt = String(row.recorded_at);
 
   const base: ChangeFeedEntry = {
-    seq, datasetId, epoch, operation, targetKind, targetId, revision,
+    seq, datasetId, epoch, generationId, operation, targetKind, targetId, revision,
     sensitivity: 'private', scope: null, text: null, actor: null, occurredAt: recordedAt,
     artifactIds: [], relations: [], tombstoneKeyHash, deleted: false, metadata: null, extensions: null,
   };
@@ -172,16 +176,16 @@ export function scanChangeFeed(
 ): ChangeFeedPage {
   const safeLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
   const safeAfter = Math.max(0, Math.trunc(afterSeq));
-  const { datasetId, epoch } = getDatasetInfo(store.db);
+  const { datasetId, epoch, generationId } = getDatasetInfo(store.db);
   const rawRows = store.db.prepare(
     `SELECT owner_id, seq, target_kind, target_id, revision, operation, tombstone_key_hash, recorded_at
      FROM changes WHERE owner_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?`
   ).all(ownerId, safeAfter, safeLimit + 1) as Array<Record<string, unknown>>;
   const hasMore = rawRows.length > safeLimit;
   const pageRows = hasMore ? rawRows.slice(0, safeLimit) : rawRows;
-  const entries = pageRows.map((row) => hydrateChangeEntry(store, ownerId, datasetId, epoch, row));
+  const entries = pageRows.map((row) => hydrateChangeEntry(store, ownerId, datasetId, epoch, generationId, row));
   const nextSeq = entries.length > 0 ? entries[entries.length - 1].seq : safeAfter;
-  return { datasetId, epoch, entries, nextSeq, hasMore };
+  return { datasetId, epoch, generationId, entries, nextSeq, hasMore };
 }
 
 export function* scanRebuildBatches(

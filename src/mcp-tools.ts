@@ -29,7 +29,7 @@ const SINGLE_EVENT_PROPS = {
   turn_id: { type: 'string' },
   work_id: { type: 'string' },
   origin_scope: { type: 'string' },
-  sensitivity: { type: 'string', enum: ['public', 'work', 'private', 'sensitive'] },
+  sensitivity: { type: 'string', enum: ['public', 'private', 'sensitive'] },
   metadata: { type: 'object' },
   extensions: { type: 'object' },
   critical_extensions: { type: 'object' },
@@ -176,8 +176,8 @@ export function buildMcpTools(opts: {
       run: (args, auth) => {
         const events = parseRecordEventsInput(args, auth);
         const sourceId = auth.sourceId ?? 'mcp_client';
-        const results = store.appendEvents(auth.ownerId, sourceId, events);
-        return { ok: true, sourceId, committedSeq: store.currentSeq(auth.ownerId), results };
+        const results = store.appendEvents(auth.ownerId, sourceId, events, { materializeConstraints: false });
+        return { ok: true, sourceId, ...store.getDatasetInfo(), committedSeq: store.currentSeq(auth.ownerId), results };
       },
     },
     {
@@ -201,12 +201,10 @@ export function buildMcpTools(opts: {
         if (current && !canReadMemoryRecord(auth, current)) {
           throw new MemoryError('FORBIDDEN', 'Access denied', 403);
         }
-        if (auth.allowedSensitivities?.length) {
-          for (const evId of sourceEventIds) {
-            const ev = store.getEventById(auth.ownerId, evId);
-            if (ev && !canReadEventRecord(auth, ev)) {
-              throw new MemoryError('FORBIDDEN', 'Access denied', 403);
-            }
+        for (const evId of sourceEventIds) {
+          const ev = store.getEventById(auth.ownerId, evId);
+          if (ev && !canReadEventRecord(auth, ev)) {
+            throw new MemoryError('FORBIDDEN', 'Access denied', 403);
           }
         }
         return store.correctMemory(auth.ownerId, {

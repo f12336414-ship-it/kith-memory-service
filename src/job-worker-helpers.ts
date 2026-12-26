@@ -1,4 +1,5 @@
 import { scanRebuildBatches } from './change-stream.js';
+import { getDatasetInfo } from './dataset-lineage.js';
 import { DEFAULT_LOCAL_EGRESS_POLICY, evaluateEgress } from './egress-policy.js';
 import type { SidecarEngineAdapter, SidecarIngestItem } from './sidecar.js';
 import type { MemoryCoreStore } from './store.js';
@@ -234,8 +235,9 @@ export function finalizeRebuildState(
         `UPDATE jobs SET state = 'done', lease_until = NULL, updated_at = ? WHERE owner_id = ? AND job_id IN (${ph})`
       ).run(doneAt, ownerId, ...preRemoveIds);
     }
-    store.setEngineState(ownerId, { engineStatus: 'ok', indexedThrough: snapshotSeq });
+    const { generationId } = getDatasetInfo(store.db);
+    store.setEngineState(ownerId, { engineStatus: 'ok', indexedThrough: snapshotSeq, generationId });
     store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)')
-      .run(ownerId, 'sidecar_rebuilt', JSON.stringify({ rebuiltCount, snapshotSeq }), doneAt);
+      .run(ownerId, 'sidecar_rebuilt', JSON.stringify({ rebuiltCount, snapshotSeq, generationId }), doneAt);
   });
 }

@@ -6,6 +6,13 @@ import type {
   DigestRecord,
 } from './cognition-types.js';
 import { mapMemoryRow } from './row-mappers.js';
+import {
+  type ClaimAccessSource,
+  deriveClaimAccess,
+  normalizeCompartment,
+  normalizeSensitivity,
+  type Sensitivity,
+} from './sensitivity.js';
 import type { MemoryCoreStore } from './store.js';
 import type { MemoryRecord } from './types.js';
 
@@ -19,6 +26,34 @@ function parseMeta(m: MemoryRecord): CognitionMetadata {
   return (m.metadata ?? {}) as CognitionMetadata;
 }
 
+function deriveDigestAccess(
+  store: MemoryCoreStore,
+  ownerId: string,
+  memories: readonly MemoryRecord[]
+): { sensitivity: Sensitivity; compartment: string | null } {
+  const sources: ClaimAccessSource[] = [];
+  const evIds = new Set<string>();
+  for (const m of memories) {
+    sources.push({
+      sensitivity: normalizeSensitivity(m.sensitivity),
+      compartment: normalizeCompartment(m.appliesTo),
+    });
+    for (const eid of m.sourceEventIds) evIds.add(eid);
+  }
+  const evStmt = store.db.prepare(
+    'SELECT e.sensitivity, c.work_id FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id WHERE e.owner_id = ? AND e.event_id = ?'
+  );
+  for (const eid of evIds) {
+    const row = evStmt.get(ownerId, eid) as { sensitivity?: unknown; work_id?: string | null } | undefined;
+    if (!row) continue;
+    sources.push({
+      sensitivity: normalizeSensitivity(row.sensitivity),
+      compartment: normalizeCompartment(row.work_id),
+    });
+  }
+  return deriveClaimAccess(sources);
+}
+
 function upsertDigest(
   store: MemoryCoreStore,
   ownerId: string,
@@ -26,22 +61,26 @@ function upsertDigest(
   scopeKey: string,
   title: string,
   summary: string,
-  memoryIds: string[],
-  sourceEventIds: string[],
+  memories: readonly MemoryRecord[],
   nowIso: string
 ): string {
   const existing = store.db.prepare(
     'SELECT digest_id FROM memory_digests WHERE owner_id = ? AND category = ? AND scope_key = ?'
   ).get(ownerId, category, scopeKey) as { digest_id: string } | undefined;
   const digestId = existing ? String(existing.digest_id) : `dig_${randomUUID()}`;
+  const memoryIds = dedup(memories.map((m) => m.memoryId));
+  const sourceEventIds = dedup(memories.flatMap((m) => m.sourceEventIds));
+  const access = deriveDigestAccess(store, ownerId, memories);
   store.db.prepare(
-    `INSERT INTO memory_digests (digest_id, owner_id, category, scope_key, title, summary, memory_ids_json, source_event_ids_json, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO memory_digests (digest_id, owner_id, category, scope_key, title, summary, memory_ids_json, source_event_ids_json, sensitivity, compartment, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(owner_id, category, scope_key) DO UPDATE SET
        title = excluded.title,
        summary = excluded.summary,
        memory_ids_json = excluded.memory_ids_json,
        source_event_ids_json = excluded.source_event_ids_json,
+       sensitivity = excluded.sensitivity,
+       compartment = excluded.compartment,
        updated_at = excluded.updated_at`
   ).run(
     digestId,
@@ -50,8 +89,10 @@ function upsertDigest(
     scopeKey,
     title.slice(0, 160),
     summary.slice(0, 2000),
-    JSON.stringify(dedup(memoryIds)),
-    JSON.stringify(dedup(sourceEventIds)),
+    JSON.stringify(memoryIds),
+    JSON.stringify(sourceEventIds),
+    access.sensitivity,
+    access.compartment,
     nowIso
   );
   return digestId;
@@ -79,7 +120,6 @@ export function consolidateOwnerMemory(store: MemoryCoreStore, ownerId: string):
   const digestIds: string[] = [];
 
   store.tx(() => {
-    // 1. viewpoint_evolution: revision >= 2 chains
     const byMemId = new Map<string, MemoryRecord[]>();
     for (const m of allMems) {
       const list = byMemId.get(m.memoryId) ?? [];
@@ -91,20 +131,15 @@ export function consolidateOwnerMemory(store: MemoryCoreStore, ownerId: string):
       chain.sort((a, b) => a.revision - b.revision);
       const latest = chain[chain.length - 1];
       const steps = chain.map((c) => `r${c.revision}(${c.status}): ${c.value}`).join(' -> ');
-      const evIds = chain.flatMap((c) => c.sourceEventIds);
       const id = upsertDigest(
         store, ownerId, 'viewpoint_evolution', memId,
         `${latest.subject} 演变 (${chain.length} 个版本)`,
-        steps,
-        [memId],
-        evIds,
-        nowIso
+        steps, chain, nowIso
       );
       byCategory.viewpoint_evolution += 1;
       digestIds.push(id);
     }
 
-    // 2. decision_ledger: active decisions grouped by domain / targetObject
     const activeDecisions = allMems.filter((m) => m.status === 'active' && m.kind === 'decision');
     const decGroups = new Map<string, MemoryRecord[]>();
     for (const d of activeDecisions) {
@@ -125,22 +160,19 @@ export function consolidateOwnerMemory(store: MemoryCoreStore, ownerId: string):
       const id = upsertDigest(
         store, ownerId, 'decision_ledger', scopeKey,
         `决策台账：${list[0].subject} (${scopeKey})`,
-        summary,
-        list.map((d) => d.memoryId),
-        list.flatMap((d) => d.sourceEventIds),
-        nowIso
+        summary, list, nowIso
       );
       byCategory.decision_ledger += 1;
       digestIds.push(id);
     }
 
-    // 3. project_evolution: per-workstream timelines (excluding global)
     const byWork = new Map<string, MemoryRecord[]>();
     for (const m of allMems) {
-      if (!m.appliesTo || m.appliesTo === 'global') continue;
-      const list = byWork.get(m.appliesTo) ?? [];
+      const comp = normalizeCompartment(m.appliesTo);
+      if (!comp) continue;
+      const list = byWork.get(comp) ?? [];
       list.push(m);
-      byWork.set(m.appliesTo, list);
+      byWork.set(comp, list);
     }
     for (const [workId, list] of byWork) {
       const activeCnt = list.filter((m) => m.status === 'active').length;
@@ -148,16 +180,12 @@ export function consolidateOwnerMemory(store: MemoryCoreStore, ownerId: string):
       const id = upsertDigest(
         store, ownerId, 'project_evolution', workId,
         `项目演变：${workId} (${activeCnt} 条生效)`,
-        lines.join('\n'),
-        list.map((m) => m.memoryId),
-        list.flatMap((m) => m.sourceEventIds),
-        nowIso
+        lines.join('\n'), list, nowIso
       );
       byCategory.project_evolution += 1;
       digestIds.push(id);
     }
 
-    // 4. long_term_goals: active goals and goal-bearing preferences
     const goals = allMems.filter(
       (m) => m.status === 'active' && (m.kind === 'goal' || (m.kind === 'preference' && GOAL_CUE_RE.test(m.value)))
     );
@@ -166,10 +194,7 @@ export function consolidateOwnerMemory(store: MemoryCoreStore, ownerId: string):
       const id = upsertDigest(
         store, ownerId, 'long_term_goals', 'goals',
         `长期目标 (${goals.length})`,
-        summary,
-        goals.map((g) => g.memoryId),
-        goals.flatMap((g) => g.sourceEventIds),
-        nowIso
+        summary, goals, nowIso
       );
       byCategory.long_term_goals += 1;
       digestIds.push(id);
@@ -187,13 +212,7 @@ export function consolidateOwnerMemory(store: MemoryCoreStore, ownerId: string):
       .run(ownerId, 'memory_consolidated', JSON.stringify({ digestsUpserted: digestIds.length, byCategory }), nowIso);
   });
 
-  return {
-    ownerId,
-    digestsUpserted: digestIds.length,
-    byCategory,
-    digestIds,
-    updatedAt: nowIso,
-  };
+  return { ownerId, digestsUpserted: digestIds.length, byCategory, digestIds, updatedAt: nowIso };
 }
 
 export function listDigests(store: MemoryCoreStore, ownerId: string, category?: DigestCategory): DigestRecord[] {
@@ -209,6 +228,8 @@ export function listDigests(store: MemoryCoreStore, ownerId: string, category?: 
     summary: String(r.summary),
     memoryIds: JSON.parse(String(r.memory_ids_json)) as string[],
     sourceEventIds: JSON.parse(String(r.source_event_ids_json)) as string[],
+    sensitivity: normalizeSensitivity(r.sensitivity),
+    compartment: typeof r.compartment === 'string' && r.compartment.trim() ? r.compartment.trim() : null,
     updatedAt: String(r.updated_at),
   }));
 }

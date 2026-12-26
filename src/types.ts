@@ -1,11 +1,18 @@
+import {
+  parseSensitivityInput,
+  type Sensitivity,
+  SENSITIVITY_LEVELS,
+  type SensitivityRole,
+} from './sensitivity.js';
+
 export type ArtifactCategory = 'user_attachment' | 'deliverable' | 'ephemeral_ui';
 export type MemoryStatus = 'active' | 'superseded' | 'withdrawn';
 export type MemoryBasis = 'user_explicit' | 'verified_receipt' | 'model_inferred';
 export type EngineStatus = 'ok' | 'lagging' | 'quarantined' | 'offline';
-export type Role = 'sync-writer' | 'supervisor-reader' | 'work-scoped-reader' | 'harness-client' | 'mutator' | 'admin';
+export type Role = SensitivityRole;
 export type EntityKind = 'event' | 'memory' | 'artifact' | 'identity';
-export type Sensitivity = 'public' | 'work' | 'private' | 'sensitive';
-export const SENSITIVITY_LEVELS: ReadonlySet<string> = new Set<Sensitivity>(['public', 'work', 'private', 'sensitive']);
+export type IngestMode = 'live' | 'backfill';
+export { type Sensitivity, SENSITIVITY_LEVELS };
 export const SUPPORTED_CRITICAL_EXTENSIONS: ReadonlySet<string> = new Set<string>([]);
 
 export class MemoryError extends Error {
@@ -20,9 +27,9 @@ export class MemoryError extends Error {
 }
 
 export function assertValidSensitivity(value: string | undefined): Sensitivity | undefined {
-  if (value === undefined) return undefined;
-  if (!SENSITIVITY_LEVELS.has(value)) throw new MemoryError('INVALID_SENSITIVITY', `Invalid sensitivity: ${value}`, 400);
-  return value as Sensitivity;
+  const parsed = parseSensitivityInput(value);
+  if (!parsed.ok) throw new MemoryError('INVALID_SENSITIVITY', `Invalid sensitivity: ${value}`, 400);
+  return parsed.value;
 }
 
 export function assertSupportedCriticalExtensions(ext: Record<string, unknown> | null | undefined): void {
@@ -75,7 +82,8 @@ export interface EventInput {
   sourceEventId: string; kind: string; actor: string; body: string;
   occurredAt: string; occurredTz?: string; context?: EventContext;
   relations?: RelationInput[]; artifactDigests?: string[];
-  metadata?: Record<string, unknown>; sensitivity?: Sensitivity;
+  metadata?: Record<string, unknown>; sensitivity?: Sensitivity | 'work';
+  ingestMode?: IngestMode;
   extensions?: Record<string, unknown> | null;
   criticalExtensions?: Record<string, unknown> | null;
 }
@@ -161,6 +169,7 @@ export interface EngineState {
   indexedThrough: number;
   extractedThrough: number;
   engineStatus: EngineStatus;
+  generationId?: string | null;
   updatedAt: string;
 }
 

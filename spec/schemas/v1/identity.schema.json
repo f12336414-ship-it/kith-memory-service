@@ -39,7 +39,8 @@
       "items": { "type": "string" }
     },
     "sensitivity": {
-      "enum": ["public", "work", "private", "sensitive"]
+      "enum": ["public", "private", "sensitive"],
+      "description": "Orthogonal 3-level sensitivity. Legacy v1.0 archives containing 'work' normalize to 'private' on read."
     },
     "merged_into_id": {
       "type": ["string", "null"],

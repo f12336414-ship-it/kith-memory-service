@@ -1,7 +1,7 @@
 import { constraintConflictsWithStatement, listApplicableActiveConstraints } from './constraints.js';
 import { directiveConflictsWithMemory, extractTopicTokens, hasTopicOverlap, isPermissiveStatement, isRestrictiveDirective, scopesCompatible } from './directives.js';
 import { collectUnextractedTailFromStore, matchesMemoryTemporal, searchAuthorizedFtsEvents, searchAuthorizedFtsMemories } from './query-fts.js';
-import { canReadArtifact, canReadEventRecord, canReadMemoryRecord } from './query-access.js';
+import { canReadArtifact, canReadEventRecord, canReadMemoryRecord, canUseSidecarReflect, sameCompartmentOrGlobal } from './query-access.js';
 import {
   applyBudget,
   clampSidecarBudgetMs, computeTimelineFilterHash, constraintToItem, decodeTimelineCursor, dedupRecallItems,
@@ -64,7 +64,7 @@ export class MemoryQueryEngine {
       seen.add(k);
       collected.push({ item, memory, event });
     };
-    const scopeMatchesHint = (scope: string | undefined | null) => !workHint || scope === workHint || scope === 'global';
+    const scopeMatchesHint = (scope: string | undefined | null) => sameCompartmentOrGlobal(workHint, scope);
 
     const matchExpr = buildFtsMatchQuery(req.query) || buildFtsOrQuery(req.query);
     if (matchExpr) {
@@ -180,7 +180,7 @@ export class MemoryQueryEngine {
     let summary = synthesizeLocalReflection(recalled.items, recalled.recentUnextractedEvents, maxChars);
     let degraded = recalled.degraded;
     const remaining = deadline - Date.now();
-    if (sidecar && !auth.allowedSensitivities?.length && !sidecarFailed && budgetMs > 0 && recalled.engineStatus !== 'quarantined' && recalled.engineStatus !== 'offline' && allowedIds.size > 0 && remaining > 0) {
+    if (sidecar && canUseSidecarReflect(this.store, auth, sidecar.egressPolicy) && !sidecarFailed && budgetMs > 0 && recalled.engineStatus !== 'quarantined' && recalled.engineStatus !== 'offline' && allowedIds.size > 0 && remaining > 0) {
       const r = await runSidecarWithBudget((o) => sidecar.reflect(auth.ownerId, req.query, maxChars, o), remaining, telemetry);
       sidecarStatus = r.status;
       sidecarLatencyMs = (sidecarLatencyMs ?? 0) + r.latencyMs;

@@ -7,6 +7,7 @@ import {
   markStaleEpochConsumers, registerEngineConsumer, setConsumerRole, setConsumerStatus, updateConsumerCursor,
 } from './engine-registry.js';
 import { MemoryQueryEngine } from './query.js';
+import { canUseSidecarReflect } from './query-access.js';
 import { clampSidecarBudgetMs, DEFAULT_RECALL_SIDECAR_BUDGET_MS, runSidecarWithBudget } from './query-helpers.js';
 import { type EngineCapabilities, type SidecarEngineAdapter, type SidecarIngestItem, SidecarTelemetryTracker } from './sidecar.js';
 import type { MemoryCoreStore } from './store.js';
@@ -21,7 +22,7 @@ export interface CatchUpResult {
   removed: number; denied: number; cursorSeq: number; hasMore: boolean; status: EngineConsumerStatus;
 }
 export interface RebuildConsumerResult {
-  ok: boolean; datasetId: string; epoch: number; cursorSeq: number;
+  ok: boolean; datasetId: string; epoch: number; generationId: string; cursorSeq: number;
   rebuiltCount: number; deniedCount: number; status: EngineConsumerStatus;
 }
 export interface RoutedRecallResult extends RecallResponse {
@@ -46,9 +47,12 @@ export class EngineOrchestrator {
   }
 
   private key(ownerId: string, consumerId: string): string { return `${ownerId}\0${consumerId}`; }
+  private sameGen(r: EngineConsumerRecord, ds: { datasetId: string; epoch: number; generationId: string }): boolean {
+    return r.datasetId === ds.datasetId && r.epoch === ds.epoch && r.generationId === ds.generationId;
+  }
   private syncEpoch(ownerId: string) {
     const ds = getDatasetInfo(this.store.db);
-    markStaleEpochConsumers(this.store.db, ownerId, ds.datasetId, ds.epoch);
+    markStaleEpochConsumers(this.store.db, ownerId, ds.datasetId, ds.epoch, ds.generationId);
     return ds;
   }
   private audit(ownerId: string, action: string, detail: Record<string, unknown>): void {
@@ -71,14 +75,13 @@ export class EngineOrchestrator {
     const k = this.key(input.ownerId, input.consumerId);
     this.adapters.set(k, input.adapter);
     if (!this.telemetry.has(k)) this.telemetry.set(k, new SidecarTelemetryTracker(true));
-    const matchesEpoch = existing ? (existing.datasetId === ds.datasetId && existing.epoch === ds.epoch) : true;
+    const matchesEpoch = existing ? this.sameGen(existing, ds) : true;
     const status: EngineConsumerStatus = existing ? (matchesEpoch ? existing.status : 'needs_rebuild') : 'catching_up';
     return registerEngineConsumer(this.store.db, {
       ownerId: input.ownerId, consumerId: input.consumerId,
-      datasetId: existing ? existing.datasetId : ds.datasetId,
-      epoch: existing ? existing.epoch : ds.epoch,
-      engineName: input.adapter.name, engineVersion: input.engineVersion,
-      role: input.role, status, cursorSeq: existing ? existing.cursorSeq : 0,
+      datasetId: existing ? existing.datasetId : ds.datasetId, epoch: existing ? existing.epoch : ds.epoch,
+      generationId: existing ? existing.generationId : ds.generationId, engineName: input.adapter.name,
+      engineVersion: input.engineVersion, role: input.role, status, cursorSeq: existing ? existing.cursorSeq : 0,
       capabilities: input.capabilities ?? input.adapter.capabilities ?? {},
       egressPolicy: input.egressPolicy ?? input.adapter.egressPolicy ?? DEFAULT_LOCAL_EGRESS_POLICY,
     });
@@ -87,7 +90,7 @@ export class EngineOrchestrator {
   async catchUpConsumer(ownerId: string, consumerId: string, batchSize = 100): Promise<CatchUpResult> {
     const ds = this.syncEpoch(ownerId);
     const { rec, adapter } = this.requireConsumer(ownerId, consumerId);
-    if (rec.datasetId !== ds.datasetId || rec.epoch !== ds.epoch || rec.status === 'needs_rebuild') {
+    if (!this.sameGen(rec, ds) || rec.status === 'needs_rebuild') {
       setConsumerStatus(this.store.db, ownerId, consumerId, 'needs_rebuild');
       return { ok: false, reason: 'epoch_mismatch', processed: 0, ingested: 0, removed: 0, denied: 0, cursorSeq: rec.cursorSeq, hasMore: false, status: 'needs_rebuild' };
     }
@@ -141,7 +144,7 @@ export class EngineOrchestrator {
       ingested += 1;
     }
     const nextStatus: EngineConsumerStatus = page.hasMore ? 'catching_up' : 'ok';
-    updateConsumerCursor(this.store.db, ownerId, consumerId, page.nextSeq, ds.datasetId, ds.epoch, nextStatus);
+    updateConsumerCursor(this.store.db, ownerId, consumerId, page.nextSeq, ds.datasetId, ds.epoch, nextStatus, ds.generationId);
     return { ok: true, processed: page.entries.length, ingested, removed, denied, cursorSeq: page.nextSeq, hasMore: page.hasMore, status: nextStatus };
   }
 
@@ -170,8 +173,8 @@ export class EngineOrchestrator {
       for (const rawBatch of scanRebuildBatches(this.store, ownerId, snapshotSeq, batchSize)) items.push(...filterBatch(rawBatch));
       rebuiltCount = (await adapter.rebuildBank(ownerId, items)).rebuiltCount;
     }
-    updateConsumerCursor(this.store.db, ownerId, consumerId, snapshotSeq, ds.datasetId, ds.epoch, 'ok');
-    return { ok: true, datasetId: ds.datasetId, epoch: ds.epoch, cursorSeq: snapshotSeq, rebuiltCount, deniedCount, status: 'ok' };
+    updateConsumerCursor(this.store.db, ownerId, consumerId, snapshotSeq, ds.datasetId, ds.epoch, 'ok', ds.generationId);
+    return { ok: true, datasetId: ds.datasetId, epoch: ds.epoch, generationId: ds.generationId, cursorSeq: snapshotSeq, rebuiltCount, deniedCount, status: 'ok' };
   }
 
   async recallWithRouting(
@@ -188,7 +191,7 @@ export class EngineOrchestrator {
     if (!rec) return { ...this.query.recall(req, auth, [], { sidecarStatus: 'disabled' }), consumerId: null, engineBlockedReason: 'no_consumer', reflectText: null };
     const adapter = this.adapters.get(this.key(ownerId, rec.consumerId));
     if (!adapter) return { ...this.query.recall(req, auth, [], { sidecarFailed: true, sidecarStatus: 'error' }), consumerId: rec.consumerId, engineBlockedReason: 'adapter_missing', reflectText: null };
-    if (rec.datasetId !== ds.datasetId || rec.epoch !== ds.epoch || rec.status === 'needs_rebuild') {
+    if (!this.sameGen(rec, ds) || rec.status === 'needs_rebuild') {
       setConsumerStatus(this.store.db, ownerId, rec.consumerId, 'needs_rebuild');
       return { ...this.query.recall(req, auth, [], { sidecarFailed: true, sidecarStatus: 'error' }), consumerId: rec.consumerId, engineBlockedReason: 'needs_rebuild', reflectText: null };
     }
@@ -205,7 +208,7 @@ export class EngineOrchestrator {
       sidecarFailed: !callRes.ok, sidecarStatus: callRes.status, sidecarLatencyMs: callRes.latencyMs,
     });
     let reflectText: string | null = null;
-    if (opts?.includeReflect && rec.capabilities.reflect === true && callRes.ok) {
+    if (opts?.includeReflect && rec.capabilities.reflect === true && callRes.ok && canUseSidecarReflect(this.store, auth, rec.egressPolicy)) {
       const remaining = budgetMs - (Date.now() - started);
       if (remaining > 0) {
         const refRes = await runSidecarWithBudget((o) => adapter.reflect(ownerId, req.query, req.maxChars ?? 2000, o), remaining, tracker);
@@ -265,12 +268,8 @@ export class EngineOrchestrator {
     return this.store.tx(() => {
       const target = getEngineConsumer(this.store.db, ownerId, newConsumerId);
       if (!target) throw new MemoryError('CONSUMER_NOT_FOUND', `Consumer '${newConsumerId}' not found`, 404);
-      if (target.datasetId !== ds.datasetId || target.epoch !== ds.epoch) {
-        throw new MemoryError('EPOCH_MISMATCH', `Consumer '${newConsumerId}' is not on current dataset/epoch`, 409);
-      }
-      if (target.status !== 'ok') {
-        throw new MemoryError('CONSUMER_NOT_READY', `Consumer '${newConsumerId}' status is '${target.status}', expected 'ok'`, 409);
-      }
+      if (!this.sameGen(target, ds)) throw new MemoryError('EPOCH_MISMATCH', `Consumer '${newConsumerId}' is not on current dataset/epoch`, 409);
+      if (target.status !== 'ok') throw new MemoryError('CONSUMER_NOT_READY', `Consumer '${newConsumerId}' status is '${target.status}', expected 'ok'`, 409);
       const prevPrimary = listEngineConsumers(this.store.db, ownerId).find((c) => c.role === 'primary' && c.consumerId !== newConsumerId) ?? null;
       if (prevPrimary) setConsumerRole(this.store.db, ownerId, prevPrimary.consumerId, 'rollback_ready');
       setConsumerRole(this.store.db, ownerId, newConsumerId, 'primary');
@@ -286,7 +285,7 @@ export class EngineOrchestrator {
       const currentPrimary = all.find((c) => c.role === 'primary') ?? null;
       const target = all.find((c) => c.role === 'rollback_ready') ?? null;
       if (!target) throw new MemoryError('NO_ROLLBACK_TARGET', 'No rollback_ready consumer available', 409);
-      if (target.datasetId !== ds.datasetId || target.epoch !== ds.epoch || target.status !== 'ok') {
+      if (!this.sameGen(target, ds) || target.status !== 'ok') {
         throw new MemoryError('ROLLBACK_TARGET_UNHEALTHY', `Rollback target '${target.consumerId}' is not healthy on current epoch`, 409);
       }
       if (currentPrimary) setConsumerRole(this.store.db, ownerId, currentPrimary.consumerId, 'shadow');

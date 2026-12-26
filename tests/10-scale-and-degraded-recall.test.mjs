@@ -16,8 +16,8 @@ function tmpDir(prefix) {
 
 function bulkInsertEvents(store, ownerId, rows) {
   const insEv = store.db.prepare(
-    `INSERT INTO events (event_id, owner_id, source_id, source_event_id, kind, actor, body, content_hash, occurred_at, occurred_tz, recorded_at, seq, deleted_at, metadata_json, is_directive)
-     VALUES (?, ?, 'bulk', ?, ?, 'agent', ?, ?, ?, NULL, ?, ?, NULL, NULL, 0)`
+    `INSERT INTO events (event_id, owner_id, source_id, source_event_id, kind, actor, body, content_hash, occurred_at, occurred_tz, recorded_at, seq, deleted_at, metadata_json, is_directive, sensitivity)
+     VALUES (?, ?, 'bulk', ?, ?, 'agent', ?, ?, ?, NULL, ?, ?, NULL, NULL, 0, ?)`
   );
   const insCtx = store.db.prepare(
     `INSERT INTO event_context (event_id, owner_id, work_id) VALUES (?, ?, ?)`
@@ -34,7 +34,7 @@ function bulkInsertEvents(store, ownerId, rows) {
       const r = rows[i];
       const id = r.id;
       const seq = baseSeq + i + 1;
-      insEv.run(id, ownerId, id, r.kind ?? 'task.note', r.body, `h_${id}`, r.occurredAt ?? now, now, seq);
+      insEv.run(id, ownerId, id, r.kind ?? 'task.note', r.body, `h_${id}`, r.occurredAt ?? now, now, seq, r.sensitivity ?? 'private');
       insCtx.run(id, ownerId, r.workId ?? null);
       insFts.run(id, ownerId, r.workId ?? '', r.tokens ?? tokenizeForFts(r.body));
       ids.push(id);
@@ -46,8 +46,8 @@ function bulkInsertEvents(store, ownerId, rows) {
 
 function bulkInsertMemories(store, ownerId, rows) {
   const insMem = store.db.prepare(
-    `INSERT INTO memories (memory_id, revision, owner_id, kind, subject_key, subject, value, applies_to, basis, status, generator_version, valid_from, valid_to, recorded_at, seq, source_event_ids_json, artifact_ids_json)
-     VALUES (?, ?, ?, 'fact', ?, ?, ?, ?, 'user_explicit', ?, 'test', ?, ?, ?, ?, '[]', '[]')`
+    `INSERT INTO memories (memory_id, revision, owner_id, kind, subject_key, subject, value, applies_to, basis, status, generator_version, valid_from, valid_to, recorded_at, seq, source_event_ids_json, artifact_ids_json, sensitivity)
+     VALUES (?, ?, ?, 'fact', ?, ?, ?, ?, 'user_explicit', ?, 'test', ?, ?, ?, ?, '[]', '[]', ?)`
   );
   const insFts = store.db.prepare(
     `INSERT INTO memories_fts (memory_id, revision, owner_id, applies_to, tokens) VALUES (?, ?, ?, ?, ?)`
@@ -63,7 +63,7 @@ function bulkInsertMemories(store, ownerId, rows) {
       insMem.run(
         r.id, rev, ownerId, r.id, r.subject, r.value, r.appliesTo,
         r.status ?? 'active', r.validFrom ?? '2026-12-01T00:00:00Z', r.validTo ?? null,
-        r.recordedAt ?? now, seq
+        r.recordedAt ?? now, seq, r.sensitivity ?? 'private'
       );
       insFts.run(r.id, rev, ownerId, r.appliesTo, tokenizeForFts(`${r.subject} ${r.value}`));
     }
@@ -161,17 +161,17 @@ test('Bug 2: global scope, grantedEventIds buried behind 100 rows, temporal filt
         id: `evt_other_${i}`, workId: 'ws:other', body: `alphakey matching row ${i}`,
       })),
       { id: 'evt_granted_buried', workId: 'ws:secret', body: 'alphakey granted needle' },
-      { id: 'evt_global_ok', workId: 'global', body: 'alphakey global policy' },
-      { id: 'evt_playbook_hidden', workId: 'global', kind: 'playbook_retired', body: 'alphakey old playbook' },
-      { id: 'evt_playbook_dot', workId: 'global', kind: 'playbook.archived', body: 'alphakey dot playbook' },
-      { id: 'evt_playbookx_visible', workId: 'global', kind: 'playbookx', body: 'alphakey non-playbook underscore edge' },
+      { id: 'evt_global_ok', workId: 'global', sensitivity: 'public', body: 'alphakey global policy' },
+      { id: 'evt_playbook_hidden', workId: 'global', sensitivity: 'public', kind: 'playbook_retired', body: 'alphakey old playbook' },
+      { id: 'evt_playbook_dot', workId: 'global', sensitivity: 'public', kind: 'playbook.archived', body: 'alphakey dot playbook' },
+      { id: 'evt_playbookx_visible', workId: 'global', sensitivity: 'public', kind: 'playbookx', body: 'alphakey non-playbook underscore edge' },
     ]);
     bulkInsertMemories(store, owner, [
       ...Array.from({ length: 80 }, (_, i) => ({
         id: `mem_wd_${i}`, appliesTo: 'ws:csdn', subject: 'alphakey', value: `withdrawn ${i}`, status: 'withdrawn',
       })),
       { id: 'mem_old_active', appliesTo: 'ws:csdn', subject: 'alphakey', value: 'historical v1', status: 'superseded', validFrom: '2026-01-01T00:00:00Z', validTo: '2026-06-01T00:00:00Z', recordedAt: '2026-01-02T00:00:00Z' },
-      { id: 'mem_global_rule', appliesTo: 'global', subject: 'alphakey', value: 'global rule', status: 'active' },
+      { id: 'mem_global_rule', appliesTo: 'global', sensitivity: 'public', subject: 'alphakey', value: 'global rule', status: 'active' },
       { id: 'mem_csdn_live', appliesTo: 'ws:csdn', subject: 'alphakey', value: 'active csdn', status: 'active', validFrom: '2026-06-01T00:00:00Z', recordedAt: '2026-06-02T00:00:00Z' },
     ]);
     store.setEngineState(owner, { indexedThrough: store.currentSeq(owner), extractedThrough: store.currentSeq(owner), engineStatus: 'ok' });

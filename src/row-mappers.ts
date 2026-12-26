@@ -1,4 +1,5 @@
-import type { ArtifactRecord, ChangeRecord, EntityKind, EventRecord, MemoryRecord, Sensitivity } from './types.js';
+import { normalizeSensitivity } from './sensitivity.js';
+import type { ArtifactRecord, ChangeRecord, EntityKind, EventRecord, MemoryRecord } from './types.js';
 
 function parseJsonObj(raw: unknown): Record<string, unknown> | null {
   return typeof raw === 'string' && raw.trim()
@@ -6,10 +7,8 @@ function parseJsonObj(raw: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function parseSensitivity(raw: unknown): Sensitivity {
-  return raw === 'public' || raw === 'work' || raw === 'private' || raw === 'sensitive'
-    ? raw
-    : 'private';
+function parseSensitivity(raw: unknown) {
+  return normalizeSensitivity(raw);
 }
 
 export function mapArtifactRow(r: Record<string, unknown>): ArtifactRecord {

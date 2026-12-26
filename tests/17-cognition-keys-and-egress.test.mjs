@@ -165,7 +165,7 @@ test('Cloud cognition pre-egress gate blocks private/sensitive by default and ho
 
   const localPolicy = resolveCognitionEgressPolicy('http://127.0.0.1:8080/v1');
   assert.equal(localPolicy.trustZone, 'local');
-  assert.deepEqual(localPolicy.allowedSensitivities, ['public', 'work', 'private', 'sensitive']);
+  assert.deepEqual(localPolicy.allowedSensitivities, ['public', 'private', 'sensitive']);
 
   const dir = tmpDir('kith-cog-egress-');
   const store = new MemoryCoreStore(dir);
@@ -198,7 +198,7 @@ test('Cloud cognition pre-egress gate blocks private/sensitive by default and ho
     assert.ok(!skips.some((s) => String(s.detail_json).includes('私密测试') || String(s.detail_json).includes('敏感测试')));
 
     const optInCloud = resolveCognitionEgressPolicy('https://api.deepseek.com/v1', undefined, parseSensitivitiesCsv('public,work,private'));
-    assert.deepEqual(optInCloud.allowedSensitivities, ['public', 'work', 'private']);
+    assert.deepEqual(optInCloud.allowedSensitivities, ['public', 'private']);
     const workerOptIn = new MemoryJobWorker({
       store,
       extractor: new RuleBasedMemoryExtractor(),
@@ -247,7 +247,7 @@ test('loadSecretFromEnvFile parses quotes safely and /v1/health exposes non-secr
       mode: 'shadow',
       model: 'deepseek-flash',
       trustZone: 'cloud',
-      allowedSensitivities: ['public', 'work', 'private'],
+      allowedSensitivities: ['public', 'private'],
     });
   } finally {
     await daemon.stop();

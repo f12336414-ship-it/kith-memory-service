@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { exportArchive } from '../dist/archive.js';
 import { MemoryQueryEngine } from '../dist/query.js';
 import { createMemoryHttpServer } from '../dist/server.js';
@@ -163,7 +164,7 @@ test('HTTP REST streaming blobs, ACL isolation, Host/Origin guards, MCP role sep
     srv.close();
     store.close();
 
-    const cliPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/cli.js');
+    const cliPath = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
     const verifyOut = JSON.parse(execFileSync(process.execPath, [cliPath, 'verify', arcDir], { encoding: 'utf8' }));
     assert.equal(verifyOut.ok, true);
     // CLI import is fail-closed without --tombstones or --break-glass, and rejects missing --tombstones file!

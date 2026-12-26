@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { startMemoryDaemon } from '../dist/daemon.js';
 import { MemoryCoreStore } from '../dist/store.js';
 
@@ -25,7 +26,7 @@ test('second independent MCP harness, scope isolation, and offline restore witho
   const arcDir = tmpDir('kms-second-arc-');
   const restoredDir = tmpDir('kms-second-restored-');
   const owner = 'owner_second';
-  const cliPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/cli.js');
+  const cliPath = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 
   try {
     const store = new MemoryCoreStore(memDir);

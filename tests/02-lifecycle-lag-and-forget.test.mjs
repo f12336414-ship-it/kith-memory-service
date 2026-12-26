@@ -78,6 +78,7 @@ test('Natural-language reversal lag: un-extracted recency tail catches zero-over
     const [e1] = store.appendEvents(owner, 'kith', [{
       sourceEventId: 'msg:old', kind: 'user_message', actor: 'user',
       body: 'CSDN 可以直接自动发布', occurredAt: '2026-12-01T00:00:00.000Z',
+      context: { workId: 'work_csdn' },
     }]);
     store.createMemory(owner, {
       memoryId: 'mem_auto', kind: 'preference', subjectKey: 'csdn:auto',
@@ -252,18 +253,28 @@ test('Scope isolation (P0 #1): work-scoped-reader cannot read main or NULL workI
       { sourceEventId: 'm:work', kind: 'chat.user', actor: 'user', body: 'OWN_WORK_NEEDLE', occurredAt: '2026-12-01T00:02:00.000Z', context: { workId: 'work_csdn' } },
     ]);
     const [eGlobal] = store.appendEvents(owner, 'kith', [
-      { sourceEventId: 'm:glob', kind: 'chat.user', actor: 'user', body: 'GLOBAL_PREF_SRC', occurredAt: '2026-12-01T00:03:00.000Z', context: { workId: 'global' } },
+      { sourceEventId: 'm:glob', kind: 'chat.user', actor: 'user', body: 'GLOBAL_PREF_SRC', occurredAt: '2026-12-01T00:03:00.000Z', context: { workId: 'global' }, sensitivity: 'public' },
     ]);
     store.createMemory(owner, {
       memoryId: 'mem_glob', kind: 'preference', subjectKey: 'global:style',
       subject: 'GLOBAL_PREF', value: 'GLOBAL_PREF_VALUE', appliesTo: 'global',
       basis: 'user_explicit', generatorVersion: 'v1', validFrom: '2026-12-01T00:00:00.000Z', sourceEventIds: [eGlobal.eventId],
+      sensitivity: 'public',
+    });
+    const [eGlobalPriv] = store.appendEvents(owner, 'kith', [
+      { sourceEventId: 'm:glob_priv', kind: 'chat.user', actor: 'user', body: 'GLOBAL_PRIV_SRC', occurredAt: '2026-12-01T00:04:00.000Z', context: { workId: 'global' }, sensitivity: 'private' },
+    ]);
+    store.createMemory(owner, {
+      memoryId: 'mem_glob_priv', kind: 'preference', subjectKey: 'global:private_style',
+      subject: 'GLOBAL_PRIV', value: 'GLOBAL_PRIV_VALUE', appliesTo: 'global',
+      basis: 'user_explicit', generatorVersion: 'v1', validFrom: '2026-12-01T00:00:00.000Z', sourceEventIds: [eGlobalPriv.eventId],
     });
     const workerAuth = { ownerId: owner, role: 'work-scoped-reader', workId: 'work_csdn' };
     assert.equal(query.recall({ query: 'PRIVATE_MAIN_NEEDLE' }, workerAuth).items.length, 0);
     assert.equal(query.recall({ query: 'PRIVATE_NULL_NEEDLE' }, workerAuth).items.length, 0);
     assert.equal(query.recall({ query: 'OWN_WORK_NEEDLE' }, workerAuth).items.length, 1);
     assert.equal(query.recall({ query: 'GLOBAL_PREF_VALUE' }, workerAuth).items.length, 1);
+    assert.equal(query.recall({ query: 'GLOBAL_PRIV_VALUE' }, workerAuth).items.length, 0);
     const tlBodies = query.timeline({}, workerAuth).events.map((e) => e.body);
     assert.equal(tlBodies.some((b) => b.includes('PRIVATE_MAIN_NEEDLE') || b.includes('PRIVATE_NULL_NEEDLE')), false);
     assert.equal(tlBodies.some((b) => b.includes('OWN_WORK_NEEDLE')), true);

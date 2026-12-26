@@ -177,6 +177,7 @@ CREATE TABLE IF NOT EXISTS engine_state (
   indexed_through INTEGER NOT NULL DEFAULT 0,
   extracted_through INTEGER NOT NULL DEFAULT 0,
   engine_status TEXT NOT NULL DEFAULT 'ok',
+  generation_id TEXT,
   updated_at TEXT NOT NULL
 );
 

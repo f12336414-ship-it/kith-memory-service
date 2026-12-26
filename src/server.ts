@@ -15,8 +15,15 @@ import {
   type AuthContext,
   type EventInput,
   type ForgetResult,
+  type IngestMode,
   MemoryError,
 } from './types.js';
+
+function parseIngestMode(raw: unknown, fieldName: string): IngestMode | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (raw === 'live' || raw === 'backfill') return raw;
+  throw new MemoryError('INVALID_PARAM', `Parameter "${fieldName}" must be "live" or "backfill"`, 400);
+}
 
 const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$/i;
 const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$/i;
@@ -50,7 +57,8 @@ function validateSyncEvent(ev: unknown, idx: number, strictHarness: boolean): Ev
   }
   assertValidSensitivity(r.sensitivity as string | undefined);
   assertSupportedCriticalExtensions(r.criticalExtensions as Record<string, unknown> | undefined);
-  return ev as EventInput;
+  const evMode = parseIngestMode(r.ingest_mode ?? r.ingestMode, `events[${idx}].ingest_mode`);
+  return evMode ? { ...(ev as EventInput), ingestMode: evMode } : (ev as EventInput);
 }
 
 function tokenMatch(header: string | undefined, expected: string): boolean {
@@ -157,6 +165,24 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
           throw new MemoryError('FORBIDDEN', 'sync-writer or harness-client required', 403);
         }
         const body = await readJsonBody(req);
+        const dsInfo = store.getDatasetInfo();
+        const hdrGenRaw = req.headers['x-memory-expected-generation'];
+        const hdrGen = typeof hdrGenRaw === 'string' && hdrGenRaw.trim() ? hdrGenRaw.trim() : undefined;
+        const bodyGenRaw = body.expected_generation_id ?? body.expectedGenerationId;
+        if (bodyGenRaw !== undefined && bodyGenRaw !== null && typeof bodyGenRaw !== 'string') {
+          throw new MemoryError('INVALID_PARAM', 'Parameter "expected_generation_id" must be a string', 400);
+        }
+        const bodyGen = typeof bodyGenRaw === 'string' && bodyGenRaw.trim() ? bodyGenRaw.trim() : undefined;
+        if ((hdrGen && hdrGen !== dsInfo.generationId) || (bodyGen && bodyGen !== dsInfo.generationId)) {
+          sendJson(res, 409, {
+            error: 'EPOCH_MISMATCH',
+            code: 'EPOCH_MISMATCH',
+            ...dsInfo,
+            committedSeq: store.currentSeq(auth.ownerId),
+          });
+          return;
+        }
+        const ingestMode = parseIngestMode(body.ingest_mode ?? body.ingestMode, 'ingest_mode') ?? 'live';
         const requestedSourceId = typeof body.sourceId === 'string' && body.sourceId.length > 0 ? body.sourceId : undefined;
         const sourceId = auth.role === 'admin'
           ? (requestedSourceId ?? auth.sourceId ?? 'default')
@@ -174,8 +200,8 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
         });
         const events = rawEvents.map((ev, idx) => validateSyncEvent(ev, idx, strictHarness));
         const registeredArtifacts = artifacts.map((a) => store.registerArtifact(auth.ownerId, a));
-        const results = store.appendEvents(auth.ownerId, sourceId, events);
-        sendJson(res, 200, { ok: true, committedSeq: store.currentSeq(auth.ownerId), artifacts: registeredArtifacts, results });
+        const results = store.appendEvents(auth.ownerId, sourceId, events, { ingestMode });
+        sendJson(res, 200, { ok: true, ...store.getDatasetInfo(), committedSeq: store.currentSeq(auth.ownerId), artifacts: registeredArtifacts, results });
         return;
       }
 
@@ -183,7 +209,25 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
         if (auth.role !== 'sync-writer' && auth.role !== 'admin') throw new MemoryError('FORBIDDEN', 'sync-writer required', 403);
         const afterSeq = parseIntParam(url.searchParams.get('after_seq'), 0, 'after_seq', 0);
         const limit = parseIntParam(url.searchParams.get('limit'), 100, 'limit', 1);
-        sendJson(res, 200, { committedSeq: store.currentSeq(auth.ownerId), changes: store.listChanges(auth.ownerId, afterSeq, limit) });
+        const dsInfo = store.getDatasetInfo();
+        const reqDs = url.searchParams.get('dataset_id')?.trim();
+        const reqEpochRaw = url.searchParams.get('epoch');
+        const reqEpoch = reqEpochRaw !== null ? parseIntParam(reqEpochRaw, 1, 'epoch', 1) : undefined;
+        const reqGen = url.searchParams.get('generation_id')?.trim();
+        if (
+          (reqDs && reqDs !== dsInfo.datasetId)
+          || (reqEpoch !== undefined && reqEpoch !== dsInfo.epoch)
+          || (reqGen && reqGen !== dsInfo.generationId)
+        ) {
+          sendJson(res, 409, {
+            error: 'EPOCH_MISMATCH',
+            code: 'EPOCH_MISMATCH',
+            ...dsInfo,
+            committedSeq: store.currentSeq(auth.ownerId),
+          });
+          return;
+        }
+        sendJson(res, 200, { ...dsInfo, committedSeq: store.currentSeq(auth.ownerId), changes: store.listChanges(auth.ownerId, afterSeq, limit) });
         return;
       }
 
@@ -195,7 +239,7 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
         const constraints = listApplicableActiveConstraints(
           store, auth.ownerId, auth, workHint, limit !== undefined ? { limit } : undefined
         );
-        sendJson(res, 200, { committedSeq, constraints });
+        sendJson(res, 200, { ...store.getDatasetInfo(), committedSeq, constraints });
         return;
       }
 

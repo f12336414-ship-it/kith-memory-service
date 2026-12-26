@@ -85,9 +85,8 @@ function parseOneEvent(raw: Record<string, unknown>, auth: AuthContext, label: s
   if (typeof body !== 'string' || body.trim().length === 0) {
     throw new McpParamError(`${label}.body must be a non-empty string`);
   }
-  const actor = optString(raw, 'actor') ?? 'user';
-  const defaultKind = actor === 'assistant' ? 'chat.assistant' : 'chat.user';
-  const kind = optString(raw, 'kind') ?? defaultKind;
+  const actor = optString(raw, 'actor') ?? 'assistant';
+  const kind = optString(raw, 'kind') ?? 'assistant_note';
   const sourceEventId = optString(raw, 'source_event_id') ?? `mcp:${randomUUID()}`;
   const occurredAt = optString(raw, 'occurred_at') ?? new Date().toISOString();
   if (Number.isNaN(Date.parse(occurredAt))) {

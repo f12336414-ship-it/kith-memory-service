@@ -1,9 +1,15 @@
 import fs from 'node:fs';
 import { buildSubjectKey, extractTargetObject } from './cognition-classifier.js';
 import type { MemoryCandidateKind } from './cognition-types.js';
-import { DEFAULT_LOCAL_EGRESS_POLICY, type EngineEgressPolicy } from './egress-policy.js';
+import { DEFAULT_LOCAL_EGRESS_POLICY, type EngineEgressPolicy, evaluateEgress } from './egress-policy.js';
+import {
+  normalizeCompartment,
+  normalizeSensitivity,
+  normalizeSensitivityList,
+  parseSensitivityInput,
+  type Sensitivity,
+} from './sensitivity.js';
 import type { MemoryCoreStore } from './store.js';
-import type { Sensitivity } from './types.js';
 
 export interface ActiveKeyHint {
   subjectKey: string;
@@ -12,7 +18,6 @@ export interface ActiveKeyHint {
   appliesTo: string;
 }
 
-const VALID_SENSITIVITIES = new Set<Sensitivity>(['public', 'work', 'private', 'sensitive']);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
 const DOMAIN_ALIGN_RULES: ReadonlyArray<{ key: string; re: RegExp }> = [
@@ -97,49 +102,105 @@ export function normalizeCognitionSubjectKey(opts: {
   return `${opts.kind}:${rawSlug}:${opts.appliesTo}`;
 }
 
+function memoryEvidencePassesEgress(
+  store: MemoryCoreStore,
+  ownerId: string,
+  sourceEventIdsJson: unknown,
+  policy: EngineEgressPolicy
+): boolean {
+  if (typeof sourceEventIdsJson !== 'string' || !sourceEventIdsJson.trim()) return true;
+  let ids: unknown;
+  try { ids = JSON.parse(sourceEventIdsJson); } catch { return false; }
+  if (!Array.isArray(ids) || ids.length === 0) return true;
+  const evStmt = store.db.prepare(
+    'SELECT e.deleted_at, e.sensitivity, c.work_id FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id WHERE e.owner_id = ? AND e.event_id = ?'
+  );
+  for (const id of ids) {
+    if (typeof id !== 'string' || !id) return false;
+    const ev = evStmt.get(ownerId, id) as { deleted_at: string | null; sensitivity: string; work_id: string | null } | undefined;
+    if (!ev || ev.deleted_at !== null) return false;
+    const dec = evaluateEgress(policy, {
+      sensitivity: normalizeSensitivity(ev.sensitivity),
+      scope: ev.work_id ?? 'global',
+      deleted: false,
+    });
+    if (!dec.allowed) return false;
+  }
+  return true;
+}
+
 export function loadActiveSubjectKeyHints(
   store: MemoryCoreStore,
   ownerId: string,
   appliesTo?: string,
-  limit = 30
+  limit = 30,
+  egressPolicy?: EngineEgressPolicy
 ): ActiveKeyHint[] {
   const cap = Math.max(1, Math.min(100, limit));
-  const scope = appliesTo && appliesTo !== 'main' && appliesTo !== 'global' ? appliesTo : null;
-  const memRows = (scope
-    ? store.db.prepare(
-        `SELECT subject_key, kind, subject, applies_to FROM memories
-         WHERE owner_id = ? AND status = 'active' AND applies_to IN ('global', ?)
-         ORDER BY seq DESC LIMIT ?`
-      ).all(ownerId, scope, cap)
-    : store.db.prepare(
-        `SELECT subject_key, kind, subject, applies_to FROM memories
-         WHERE owner_id = ? AND status = 'active'
-         ORDER BY seq DESC LIMIT ?`
-      ).all(ownerId, cap)) as Array<Record<string, unknown>>;
+  const scanCap = Math.min(300, cap * 4);
+  const scope = normalizeCompartment(appliesTo);
+  const allowedSens = egressPolicy ? (normalizeSensitivityList(egressPolicy.allowedSensitivities) ?? []) : null;
+  if (allowedSens && allowedSens.length === 0) return [];
 
-  const propRows = (scope
-    ? store.db.prepare(
-        `SELECT subject_key, kind, subject, applies_to FROM cognition_proposals
-         WHERE owner_id = ? AND status = 'shadow' AND applies_to IN ('global', ?)
-         ORDER BY recorded_at DESC LIMIT ?`
-      ).all(ownerId, scope, cap)
-    : store.db.prepare(
-        `SELECT subject_key, kind, subject, applies_to FROM cognition_proposals
-         WHERE owner_id = ? AND status = 'shadow'
-         ORDER BY recorded_at DESC LIMIT ?`
-      ).all(ownerId, cap)) as Array<Record<string, unknown>>;
+  const memSensSql = allowedSens ? `AND sensitivity IN (${allowedSens.map(() => '?').join(', ')})` : '';
+  const propSensSql = allowedSens ? `AND e.sensitivity IN (${allowedSens.map(() => '?').join(', ')})` : '';
+  const sensParams = allowedSens ?? [];
+
+  const memScopeSql = scope
+    ? "AND (applies_to = ? OR (applies_to IN ('global', 'main') AND sensitivity = 'public'))"
+    : (appliesTo !== undefined || egressPolicy?.trustZone === 'cloud'
+      ? "AND applies_to IN ('global', 'main')"
+      : '');
+  const scopeParams = scope ? [scope] : [];
+
+  const memRows = store.db.prepare(
+    `SELECT subject_key, kind, subject, applies_to, sensitivity, source_event_ids_json FROM memories
+     WHERE owner_id = ? AND status = 'active' ${memScopeSql} ${memSensSql}
+     ORDER BY seq DESC LIMIT ?`
+  ).all(ownerId, ...scopeParams, ...sensParams, scanCap) as Array<Record<string, unknown>>;
+
+  const propScopeSql = scope
+    ? "AND (p.applies_to = ? OR (p.applies_to IN ('global', 'main') AND e.sensitivity = 'public'))"
+    : (appliesTo !== undefined || egressPolicy?.trustZone === 'cloud'
+      ? "AND p.applies_to IN ('global', 'main')"
+      : '');
+
+  const propRows = store.db.prepare(
+    `SELECT p.subject_key, p.kind, p.subject, p.applies_to, e.sensitivity AS event_sensitivity, c.work_id AS event_work_id
+     FROM cognition_proposals p
+     JOIN events e ON e.owner_id = p.owner_id AND e.event_id = p.source_event_id
+     LEFT JOIN event_context c ON c.event_id = e.event_id
+     WHERE p.owner_id = ? AND p.status = 'shadow' AND e.deleted_at IS NULL ${propScopeSql} ${propSensSql}
+     ORDER BY p.recorded_at DESC LIMIT ?`
+  ).all(ownerId, ...scopeParams, ...sensParams, scanCap) as Array<Record<string, unknown>>;
 
   const out: ActiveKeyHint[] = [];
   const seen = new Set<string>();
-  for (const r of [...memRows, ...propRows]) {
-    const subjectKey = String(r.subject_key);
-    const kind = String(r.kind);
-    const applies = String(r.applies_to);
+  const push = (row: Record<string, unknown>, sens: Sensitivity) => {
+    const applies = String(row.applies_to);
+    if (egressPolicy && !evaluateEgress(egressPolicy, { sensitivity: sens, scope: applies, deleted: false }).allowed) {
+      return;
+    }
+    const subjectKey = String(row.subject_key);
+    const kind = String(row.kind);
     const dedup = `${kind}|${subjectKey}|${applies}`;
-    if (seen.has(dedup)) continue;
+    if (seen.has(dedup)) return;
     seen.add(dedup);
-    out.push({ subjectKey, kind, subject: String(r.subject), appliesTo: applies });
+    out.push({ subjectKey, kind, subject: String(row.subject), appliesTo: applies });
+  };
+
+  for (const r of memRows) {
     if (out.length >= cap) break;
+    const sens = normalizeSensitivity(r.sensitivity);
+    if (egressPolicy && !memoryEvidencePassesEgress(store, ownerId, r.source_event_ids_json, egressPolicy)) continue;
+    push(r, sens);
+  }
+  for (const r of propRows) {
+    if (out.length >= cap) break;
+    const sens = normalizeSensitivity(r.event_sensitivity);
+    const evScope = typeof r.event_work_id === 'string' && r.event_work_id ? r.event_work_id : String(r.applies_to);
+    if (egressPolicy && !evaluateEgress(egressPolicy, { sensitivity: sens, scope: evScope, deleted: false }).allowed) continue;
+    push(r, sens);
   }
   return out;
 }
@@ -147,9 +208,14 @@ export function loadActiveSubjectKeyHints(
 export function resolveCognitionEgressPolicy(
   baseUrl: string,
   explicit?: EngineEgressPolicy,
-  allowedSensitivities?: readonly Sensitivity[]
+  allowedSensitivities?: ReadonlyArray<Sensitivity | 'work'>
 ): EngineEgressPolicy {
-  if (explicit) return explicit;
+  if (explicit) {
+    return {
+      ...explicit,
+      allowedSensitivities: normalizeSensitivityList(explicit.allowedSensitivities) ?? [],
+    };
+  }
   let isLocal = false;
   try {
     const host = new URL(baseUrl).hostname.toLowerCase();
@@ -157,15 +223,15 @@ export function resolveCognitionEgressPolicy(
   } catch {
     isLocal = false;
   }
-  const custom = allowedSensitivities?.filter((s) => VALID_SENSITIVITIES.has(s));
+  const custom = normalizeSensitivityList(allowedSensitivities);
   if (isLocal) {
     return custom && custom.length > 0
-      ? { trustZone: 'local', allowedSensitivities: [...new Set(custom)], denyDeleted: true }
+      ? { trustZone: 'local', allowedSensitivities: custom, denyDeleted: true }
       : { ...DEFAULT_LOCAL_EGRESS_POLICY, allowedSensitivities: [...DEFAULT_LOCAL_EGRESS_POLICY.allowedSensitivities] };
   }
   return {
     trustZone: 'cloud',
-    allowedSensitivities: custom && custom.length > 0 ? [...new Set(custom)] : ['public'],
+    allowedSensitivities: custom && custom.length > 0 ? custom : ['public'],
     denyDeleted: true,
   };
 }
@@ -174,12 +240,13 @@ export function parseSensitivitiesCsv(raw: string | undefined): Sensitivity[] | 
   if (!raw || !raw.trim()) return undefined;
   const out: Sensitivity[] = [];
   for (const part of raw.split(',')) {
-    const clean = part.trim().toLowerCase() as Sensitivity;
+    const clean = part.trim().toLowerCase();
     if (!clean) continue;
-    if (!VALID_SENSITIVITIES.has(clean)) {
-      throw new Error(`Invalid sensitivity "${part.trim()}"; expected one of public, work, private, sensitive`);
+    const parsed = parseSensitivityInput(clean);
+    if (!parsed.ok || !parsed.value) {
+      throw new Error(`Invalid sensitivity "${part.trim()}"; expected one of public, private, sensitive`);
     }
-    if (!out.includes(clean)) out.push(clean);
+    if (!out.includes(parsed.value)) out.push(parsed.value);
   }
   return out.length > 0 ? out : undefined;
 }

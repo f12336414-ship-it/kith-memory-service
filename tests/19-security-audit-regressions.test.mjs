@@ -5,13 +5,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { startMemoryDaemon } from '../dist/daemon.js';
 import { parseAgyTranscriptFile, parseCodexSessionFile } from '../scripts/sync-harnesses.mjs';
 
 const execFileAsync = promisify(execFile);
 
-const SYNC_SCRIPT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../scripts/sync-harnesses.mjs');
+const SYNC_SCRIPT = fileURLToPath(new URL('../scripts/sync-harnesses.mjs', import.meta.url));
 
 function tmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -52,6 +53,9 @@ test('P0 regressions: memory_correct, constraints, and digests sensitivity isola
       ownerId: owner, role: 'work-scoped-reader', workId: 'ws:csdn-ops',
     }, 'worker').token;
     const supTok = daemon.authStore.issueToken({ ownerId: owner, role: 'supervisor-reader' }, 'sup').token;
+    const supSensTok = daemon.authStore.issueToken({
+      ownerId: owner, role: 'supervisor-reader', allowedSensitivities: ['public', 'private', 'sensitive'],
+    }, 'sup-sens').token;
     const adminTok = daemon.authStore.issueToken({ ownerId: owner, role: 'admin' }, 'admin').token;
 
     // Seed events (sensitive + private directives) and memories (sensitive + private).
@@ -129,8 +133,12 @@ test('P0 regressions: memory_correct, constraints, and digests sensitivity isola
     })).result.content[0].text);
     assert.equal(hcRecall.activeConstraints.some((c) => c.text.includes('SENSITIVE_VAULT_KEY')), false);
 
-    const supCst = await (await fetch(`${daemon.url}/v1/constraints/active`, {
+    const supCstDefault = await (await fetch(`${daemon.url}/v1/constraints/active`, {
       headers: { Authorization: `Bearer ${supTok}` },
+    })).json();
+    assert.equal(supCstDefault.constraints.some((c) => c.summary.includes('SENSITIVE_VAULT_KEY')), false);
+    const supCst = await (await fetch(`${daemon.url}/v1/constraints/active`, {
+      headers: { Authorization: `Bearer ${supSensTok}` },
     })).json();
     assert.equal(supCst.constraints.some((c) => c.summary.includes('SENSITIVE_VAULT_KEY')), true);
 
@@ -198,6 +206,9 @@ test('P1 & P2 regressions: artifact linked-event sensitivity, sync/events lockin
     }, 'sw-locked').token;
     const adminTok = daemon.authStore.issueToken({ ownerId: owner, role: 'admin' }, 'admin').token;
     const supTok = daemon.authStore.issueToken({ ownerId: owner, role: 'supervisor-reader' }, 'sup').token;
+    const supSensTok = daemon.authStore.issueToken({
+      ownerId: owner, role: 'supervisor-reader', allowedSensitivities: ['public', 'private', 'sensitive'],
+    }, 'sup-sens').token;
 
     // P1 #1: private artifact linked to a sensitive event is blocked for restricted privileged reader.
     const sensBytes = Buffer.from('private-art-linked-to-sensitive-ev');
@@ -229,7 +240,8 @@ test('P1 & P2 regressions: artifact linked-event sensitivity, sync/events lockin
     });
     assert.equal(srcBlocked.code, 'FORBIDDEN');
     assert.equal((await fetch(`${daemon.url}/v1/blobs/${privDigest}`, { headers: { Authorization: `Bearer ${hcLockedTok}` } })).status, 200);
-    assert.equal((await fetch(`${daemon.url}/v1/blobs/${sensDigest}`, { headers: { Authorization: `Bearer ${supTok}` } })).status, 200);
+    assert.equal((await fetch(`${daemon.url}/v1/blobs/${sensDigest}`, { headers: { Authorization: `Bearer ${supTok}` } })).status, 403);
+    assert.equal((await fetch(`${daemon.url}/v1/blobs/${sensDigest}`, { headers: { Authorization: `Bearer ${supSensTok}` } })).status, 200);
 
     // P1 #2: sourceId locking for sync-writer and unbound harness-client; admin stays flexible.
     const swSync = await fetch(`${daemon.url}/v1/sync/events`, {

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { normalizeSensitivity } from './sensitivity.js';
 import {
   assertSupportedCriticalExtensions,
   type ArchiveManifest,
@@ -17,6 +18,7 @@ const SCHEMA_MAJOR_STR_RE = /^(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?(?:\.(0|[1-9]\d*))?
 export interface CanonicalArchiveManifest extends ArchiveManifest {
   dataset_id?: string;
   epoch?: number;
+  generation_id?: string;
   extensions?: Record<string, unknown> | null;
   critical_extensions?: Record<string, unknown> | null;
 }
@@ -25,6 +27,7 @@ export interface CanonicalVerifyResult extends VerifyArchiveResult {
   formatVersion?: string;
   dataset_id?: string;
   epoch?: number;
+  generation_id?: string;
 }
 
 export interface CanonicalImportResult {
@@ -34,9 +37,10 @@ export interface CanonicalImportResult {
   mirrorPresent: boolean;
   dataset_id: string;
   epoch: number;
+  generation_id: string;
 }
 
-const COMMON_META_FIELDS = ['schema_version', 'dataset_id', 'epoch', 'extensions', 'extensions_json', 'critical_extensions', 'critical_extensions_json'];
+const COMMON_META_FIELDS = ['schema_version', 'dataset_id', 'epoch', 'generation_id', 'extensions', 'extensions_json', 'critical_extensions', 'critical_extensions_json'];
 
 export const EVENT_KNOWN_FIELDS: ReadonlySet<string> = new Set([
   ...COMMON_META_FIELDS,
@@ -212,12 +216,13 @@ export function extractExtensionsWithUnknowns(
 
 export function encodeCanonicalRow(
   row: Record<string, unknown>,
-  meta: { datasetId: string; epoch: number }
+  meta: { datasetId: string; epoch: number; generationId?: string }
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {
     schema_version: CANONICAL_SCHEMA_VERSION_STR,
     dataset_id: meta.datasetId,
     epoch: meta.epoch,
+    ...(meta.generationId ? { generation_id: meta.generationId } : {}),
     ...row,
   };
   const restored: Record<string, unknown> = {};
@@ -284,7 +289,5 @@ export function encodeIdentityExportRow(
 }
 
 export function normalizeArchiveSensitivity(raw: unknown): string {
-  return raw === 'public' || raw === 'work' || raw === 'private' || raw === 'sensitive'
-    ? raw
-    : 'private';
+  return normalizeSensitivity(raw);
 }

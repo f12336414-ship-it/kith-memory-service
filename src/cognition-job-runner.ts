@@ -1,5 +1,5 @@
 import { isNonCommittedStatement } from './cognition-classifier.js';
-import { loadActiveSubjectKeyHints } from './cognition-keys.js';
+import { loadActiveSubjectKeyHints, resolveCognitionEgressPolicy } from './cognition-keys.js';
 import type { OpenAICompatibleCognitionExtractor } from './cognition-llm.js';
 import type { CognitionMode, ExtractedMemoryCandidate, MemoryCandidateKind } from './cognition-types.js';
 import { verifyCognitionCandidate } from './cognition-verifier.js';
@@ -45,25 +45,24 @@ export async function runPendingCognitionJobs(
         completed += 1;
         continue;
       }
-      if (cfg.egressPolicy) {
-        const egress = evaluateEgress(cfg.egressPolicy, {
-          sensitivity: ev.sensitivity,
-          scope: ev.context?.workId ?? 'global',
-          deleted: Boolean(ev.deletedAt),
+      const policy = cfg.egressPolicy ?? resolveCognitionEgressPolicy(cfg.extractor.baseUrl);
+      const egress = evaluateEgress(policy, {
+        sensitivity: ev.sensitivity,
+        scope: ev.context?.workId ?? 'global',
+        deleted: Boolean(ev.deletedAt),
+      });
+      if (!egress.allowed) {
+        const now = new Date().toISOString();
+        store.tx(() => {
+          store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)')
+            .run(job.owner_id, 'cognition_egress_skipped', JSON.stringify({ eventId: ev.eventId, reason: egress.reason }), now);
+          store.db.prepare(`UPDATE jobs SET state = 'done', lease_until = NULL, updated_at = ? WHERE job_id = ?`)
+            .run(now, job.job_id);
         });
-        if (!egress.allowed) {
-          const now = new Date().toISOString();
-          store.tx(() => {
-            store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)')
-              .run(job.owner_id, 'cognition_egress_skipped', JSON.stringify({ eventId: ev.eventId, reason: egress.reason }), now);
-            store.db.prepare(`UPDATE jobs SET state = 'done', lease_until = NULL, updated_at = ? WHERE job_id = ?`)
-              .run(now, job.job_id);
-          });
-          completed += 1;
-          continue;
-        }
+        completed += 1;
+        continue;
       }
-      const existingKeys = loadActiveSubjectKeyHints(store, job.owner_id, ev.context?.workId);
+      const existingKeys = loadActiveSubjectKeyHints(store, job.owner_id, ev.context?.workId, 30, policy);
       const raw = await cfg.extractor.extract(ev, { existingKeys });
       const tagged: ExtractedMemoryCandidate[] = [];
       for (const cand of raw) {

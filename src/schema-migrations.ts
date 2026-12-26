@@ -1,4 +1,13 @@
 import type { DatabaseSync } from 'node:sqlite';
+import {
+  type ClaimAccessSource,
+  deriveClaimAccess,
+  maxSensitivity,
+  normalizeCompartment,
+  normalizeSensitivity,
+  reconcileClaimAccess,
+} from './sensitivity.js';
+import { tokenizeForFts } from './tokenizer.js';
 
 export const COGNITION_TABLES_SQL = `
 CREATE TABLE IF NOT EXISTS cognition_proposals (
@@ -29,6 +38,8 @@ CREATE TABLE IF NOT EXISTS memory_digests (
   summary TEXT NOT NULL,
   memory_ids_json TEXT NOT NULL,
   source_event_ids_json TEXT NOT NULL,
+  sensitivity TEXT NOT NULL DEFAULT 'private',
+  compartment TEXT,
   updated_at TEXT NOT NULL,
   UNIQUE (owner_id, category, scope_key),
   FOREIGN KEY (owner_id) REFERENCES owners(owner_id)
@@ -62,19 +73,150 @@ function ensureColumn(db: DatabaseSync, table: string, cols: readonly string[], 
   }
 }
 
+function tableColumns(db: DatabaseSync, table: string): string[] {
+  return (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name);
+}
+
+function safeParseIdList(raw: unknown): string[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+function collectSourcesForMigration(
+  db: DatabaseSync,
+  ownerId: string,
+  sourceEventIds: readonly string[],
+  artifactIds: readonly string[],
+  hasEventContext: boolean,
+  hasRelations: boolean
+): ClaimAccessSource[] {
+  const sources: ClaimAccessSource[] = [];
+  const evStmt = hasEventContext
+    ? db.prepare('SELECT e.sensitivity, c.work_id FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id WHERE e.owner_id = ? AND e.event_id = ?')
+    : db.prepare('SELECT sensitivity, NULL AS work_id FROM events WHERE owner_id = ? AND event_id = ?');
+  for (const eid of sourceEventIds) {
+    const row = evStmt.get(ownerId, eid) as { sensitivity?: unknown; work_id?: string | null } | undefined;
+    if (!row) continue;
+    sources.push({ sensitivity: normalizeSensitivity(row.sensitivity), compartment: normalizeCompartment(row.work_id) });
+  }
+  const artStmt = db.prepare('SELECT sensitivity FROM artifacts WHERE owner_id = ? AND artifact_id = ?');
+  const linkedStmt = hasRelations && hasEventContext
+    ? db.prepare(`SELECT e.sensitivity, c.work_id FROM relations r JOIN events e ON r.from_kind = 'event' AND e.event_id = r.from_id LEFT JOIN event_context c ON c.event_id = e.event_id WHERE r.owner_id = ? AND r.to_kind = 'artifact' AND r.to_id = ?`)
+    : null;
+  let unlinkedArtFloor: ClaimAccessSource['sensitivity'] | null = null;
+  for (const aid of artifactIds) {
+    const art = artStmt.get(ownerId, aid) as { sensitivity?: unknown } | undefined;
+    if (!art) continue;
+    const artSens = normalizeSensitivity(art.sensitivity);
+    const linked = linkedStmt
+      ? (linkedStmt.all(ownerId, aid) as Array<{ sensitivity?: unknown; work_id?: string | null }>)
+      : [];
+    if (linked.length > 0) {
+      for (const l of linked) {
+        sources.push({
+          sensitivity: maxSensitivity(artSens, normalizeSensitivity(l.sensitivity)),
+          compartment: normalizeCompartment(l.work_id),
+        });
+      }
+    } else {
+      unlinkedArtFloor = unlinkedArtFloor ? maxSensitivity(unlinkedArtFloor, artSens) : artSens;
+    }
+  }
+  if (unlinkedArtFloor) {
+    if (sources.length === 0) {
+      sources.push({ sensitivity: unlinkedArtFloor, compartment: null });
+    } else {
+      sources[0] = { ...sources[0], sensitivity: maxSensitivity(sources[0].sensitivity, unlinkedArtFloor) };
+    }
+  }
+  return sources;
+}
+
+function migrateSensitivityV2(db: DatabaseSync): void {
+  const versionRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
+  const userVersion = Number(versionRow?.user_version ?? 0);
+  if (userVersion >= 2) return;
+
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    db.exec(`UPDATE events SET sensitivity = 'private' WHERE sensitivity = 'work';`);
+    db.exec(`UPDATE memories SET sensitivity = 'private' WHERE sensitivity = 'work';`);
+    db.exec(`UPDATE artifacts SET sensitivity = 'private' WHERE sensitivity = 'work';`);
+    db.exec(`UPDATE memory_digests SET sensitivity = 'private' WHERE sensitivity = 'work';`);
+
+    const tables = new Set(
+      (db.prepare(`SELECT name FROM sqlite_master WHERE type IN ('table', 'view')`).all() as Array<{ name: string }>).map((t) => t.name)
+    );
+    const hasEventContext = tables.has('event_context');
+    const hasRelations = tables.has('relations');
+    const hasMemoriesFts = tables.has('memories_fts');
+
+    const memRows = db.prepare(
+      `SELECT memory_id, revision, owner_id, subject, value, applies_to, sensitivity, source_event_ids_json, artifact_ids_json
+       FROM memories WHERE status IN ('active', 'superseded')`
+    ).all() as Array<Record<string, unknown>>;
+
+    const touchedOwners = new Set<string>();
+    const updMem = db.prepare(
+      'UPDATE memories SET sensitivity = ?, applies_to = ? WHERE owner_id = ? AND memory_id = ? AND revision = ?'
+    );
+    const delFts = hasMemoriesFts
+      ? db.prepare('DELETE FROM memories_fts WHERE owner_id = ? AND memory_id = ? AND revision = ?')
+      : null;
+    const insFts = hasMemoriesFts
+      ? db.prepare('INSERT INTO memories_fts (memory_id, revision, owner_id, applies_to, tokens) VALUES (?, ?, ?, ?, ?)')
+      : null;
+
+    for (const m of memRows) {
+      const ownerId = String(m.owner_id);
+      const memoryId = String(m.memory_id);
+      const revision = Number(m.revision);
+      const curAppliesTo = String(m.applies_to);
+      const curSens = normalizeSensitivity(m.sensitivity);
+      const srcEvIds = safeParseIdList(m.source_event_ids_json);
+      const artIds = safeParseIdList(m.artifact_ids_json);
+      const sources = collectSourcesForMigration(db, ownerId, srcEvIds, artIds, hasEventContext, hasRelations);
+      if (sources.length === 0) continue;
+      const derived = deriveClaimAccess(sources);
+      const reconciled = reconcileClaimAccess(derived, curAppliesTo, curSens);
+      if (reconciled.sensitivity !== curSens || reconciled.appliesTo !== curAppliesTo) {
+        updMem.run(reconciled.sensitivity, reconciled.appliesTo, ownerId, memoryId, revision);
+        if (delFts && insFts) {
+          delFts.run(ownerId, memoryId, revision);
+          insFts.run(memoryId, revision, ownerId, reconciled.appliesTo, tokenizeForFts(`${String(m.subject)} ${String(m.value)}`));
+        }
+        touchedOwners.add(ownerId);
+      }
+    }
+    for (const ownerId of touchedOwners) {
+      db.prepare('DELETE FROM memory_digests WHERE owner_id = ?').run(ownerId);
+    }
+    db.exec('PRAGMA user_version = 2;');
+    db.exec('COMMIT;');
+  } catch (err) {
+    try { db.exec('ROLLBACK;'); } catch {}
+    throw err;
+  }
+}
+
 export function applySchemaMigrations(db: DatabaseSync): void {
-  const evCols = (db.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>).map((c) => c.name);
+  const evCols = tableColumns(db, 'events');
   ensureColumn(db, 'events', evCols, 'is_directive', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'events', evCols, 'sensitivity', "TEXT NOT NULL DEFAULT 'private'");
   ensureColumn(db, 'events', evCols, 'extensions_json', 'TEXT');
   ensureColumn(db, 'events', evCols, 'critical_extensions_json', 'TEXT');
 
-  const cstCols = (db.prepare('PRAGMA table_info(constraints)').all() as Array<{ name: string }>).map((c) => c.name);
+  const cstCols = tableColumns(db, 'constraints');
   ensureColumn(db, 'constraints', cstCols, 'action_category', "TEXT NOT NULL DEFAULT 'general'");
   ensureColumn(db, 'constraints', cstCols, 'enforcement', "TEXT NOT NULL DEFAULT 'forbid'");
   ensureColumn(db, 'constraints', cstCols, 'excluded_scopes_json', "TEXT NOT NULL DEFAULT '[]'");
 
-  const memCols = (db.prepare('PRAGMA table_info(memories)').all() as Array<{ name: string }>).map((c) => c.name);
+  const memCols = tableColumns(db, 'memories');
   ensureColumn(db, 'memories', memCols, 'metadata_json', 'TEXT');
   ensureColumn(db, 'memories', memCols, 'sensitivity', "TEXT NOT NULL DEFAULT 'private'");
   ensureColumn(db, 'memories', memCols, 'extensions_json', 'TEXT');
@@ -99,11 +241,26 @@ export function applySchemaMigrations(db: DatabaseSync): void {
     `);
   }
 
-  const artCols = (db.prepare('PRAGMA table_info(artifacts)').all() as Array<{ name: string }>).map((c) => c.name);
+  const artCols = tableColumns(db, 'artifacts');
   ensureColumn(db, 'artifacts', artCols, 'sensitivity', "TEXT NOT NULL DEFAULT 'private'");
   ensureColumn(db, 'artifacts', artCols, 'extensions_json', 'TEXT');
   ensureColumn(db, 'artifacts', artCols, 'critical_extensions_json', 'TEXT');
 
+  const esCols = tableColumns(db, 'engine_state');
+  if (esCols.length > 0) {
+    ensureColumn(db, 'engine_state', esCols, 'generation_id', 'TEXT');
+  }
+
+  const ecCols = tableColumns(db, 'engine_consumers');
+  if (ecCols.length > 0) {
+    ensureColumn(db, 'engine_consumers', ecCols, 'generation_id', "TEXT NOT NULL DEFAULT ''");
+  }
+
   db.exec(COGNITION_TABLES_SQL);
+  const digCols = tableColumns(db, 'memory_digests');
+  ensureColumn(db, 'memory_digests', digCols, 'sensitivity', "TEXT NOT NULL DEFAULT 'private'");
+  ensureColumn(db, 'memory_digests', digCols, 'compartment', 'TEXT');
+
   db.exec('CREATE INDEX IF NOT EXISTS idx_events_owner_directive ON events(owner_id, is_directive, seq DESC);');
+  migrateSensitivityV2(db);
 }

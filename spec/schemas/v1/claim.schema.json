@@ -61,7 +61,8 @@
       "minLength": 1
     },
     "sensitivity": {
-      "enum": ["public", "work", "private", "sensitive"]
+      "enum": ["public", "private", "sensitive"],
+      "description": "Orthogonal 3-level sensitivity. Legacy v1.0 archives containing 'work' normalize to 'private' on read."
     },
     "basis": {
       "enum": ["user_explicit", "verified_receipt", "model_inferred"]

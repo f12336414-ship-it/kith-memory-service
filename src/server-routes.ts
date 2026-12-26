@@ -3,7 +3,8 @@ import { exportArchive, verifyArchive } from './archive.js';
 import type { IdentityInput, IdentityKind, IdentityStatus } from './identities.js';
 import type { CognitionMode } from './cognition-types.js';
 import type { MemoryJobWorker } from './job-worker.js';
-import { canReadMemoryRecord } from './query-access.js';
+import { canReadMemoryRecord, canReadWork } from './query-access.js';
+import { normalizeSensitivity } from './sensitivity.js';
 import type { SidecarEngineAdapter, SidecarTelemetryTracker } from './sidecar.js';
 import type { MemoryCoreStore } from './store.js';
 import { type AuthContext, MemoryError, type Sensitivity } from './types.js';
@@ -81,11 +82,12 @@ export async function handleAuxiliaryRoute(
     const state = store.getEngineState(auth.ownerId);
     const committedSeq = store.currentSeq(auth.ownerId);
     const telemetry = sidecarTelemetry.snapshot();
+    const dsInfo = store.getDatasetInfo();
     sendJson(res, 200, {
       ok: true,
-      ...store.getDatasetInfo(),
-      committedSeq,
       ...state,
+      ...dsInfo,
+      committedSeq,
       indexLagSeq: Math.max(0, committedSeq - state.indexedThrough),
       sidecar: {
         configured: Boolean(sidecar),
@@ -178,14 +180,21 @@ export async function handleAuxiliaryRoute(
     const category = url.searchParams.get('category')?.trim() || undefined;
     const rawDigests = await onListDigests(auth.ownerId, category);
     let digests = rawDigests;
-    if (auth.allowedSensitivities?.length && Array.isArray(rawDigests)) {
+    if (Array.isArray(rawDigests)) {
+      const hasSensitive = Boolean(store.db.prepare(
+        `SELECT 1 FROM memories WHERE owner_id = ? AND status IN ('active', 'superseded') AND sensitivity = 'sensitive' LIMIT 1`
+      ).get(auth.ownerId));
       digests = rawDigests.filter((d) => {
         if (!d || typeof d !== 'object') return false;
         const rec = d as Record<string, unknown>;
+        if (rec.sensitivity !== undefined) {
+          const scope = typeof rec.compartment === 'string' ? rec.compartment : 'global';
+          if (!canReadWork(auth, scope, normalizeSensitivity(rec.sensitivity))) return false;
+        }
         const ids = Array.isArray(rec.memoryIds)
           ? rec.memoryIds
           : (Array.isArray(rec.sourceMemoryIds) ? rec.sourceMemoryIds : null);
-        if (!ids) return false;
+        if (!ids) return !auth.allowedSensitivities?.length && !hasSensitive;
         return ids.every((id) => {
           if (typeof id !== 'string') return false;
           const mem = store.getMemoryById(auth.ownerId, id);

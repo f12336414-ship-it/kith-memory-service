@@ -59,24 +59,25 @@ export async function exportArchive(store: MemoryCoreStore, outDir: string): Pro
 
       assertNoForgetLeaks(events, memories, artifacts, tombstones);
       const eventArtifactIds = collectEventArtifactIds(snap);
+      const rowMeta = { datasetId: dsInfo.datasetId, epoch: dsInfo.epoch };
       const identities = [
         ...owners.map((r) => ({ table: 'owners', data: r })),
         ...sources.map((r) => ({ table: 'sources', data: r })),
         ...works.map((r) => ({ table: 'works', data: r })),
-        ...identityRows.map((r) => encodeIdentityExportRow(r, dsInfo)),
+        ...identityRows.map((r) => encodeIdentityExportRow(r, rowMeta)),
       ];
       writeJsonl(path.join(stageDir, 'identities.jsonl'), identities);
-      writeJsonl(path.join(stageDir, 'events.jsonl'), events.map((ev) => encodeCanonicalRow({ ...ev, artifact_ids_json: JSON.stringify(eventArtifactIds.get(String(ev.event_id)) ?? []) }, dsInfo)));
-      writeJsonl(path.join(stageDir, 'memories.jsonl'), memories.map((m) => encodeCanonicalRow(m, dsInfo)));
+      writeJsonl(path.join(stageDir, 'events.jsonl'), events.map((ev) => encodeCanonicalRow({ ...ev, artifact_ids_json: JSON.stringify(eventArtifactIds.get(String(ev.event_id)) ?? []) }, rowMeta)));
+      writeJsonl(path.join(stageDir, 'memories.jsonl'), memories.map((m) => encodeCanonicalRow(m, rowMeta)));
       writeJsonl(path.join(stageDir, 'constraints.jsonl'), constraints);
       writeJsonl(path.join(stageDir, 'relations.jsonl'), relations);
       writeJsonl(path.join(stageDir, 'changes.jsonl'), changes.map((c) => encodeCanonicalRow(c, dsInfo)));
       writeJsonl(path.join(stageDir, 'tombstones.jsonl'), tombstones);
-      writeJsonl(path.join(stageDir, 'artifacts.jsonl'), artifacts.map((a) => encodeCanonicalRow(a, dsInfo)));
+      writeJsonl(path.join(stageDir, 'artifacts.jsonl'), artifacts.map((a) => encodeCanonicalRow(a, rowMeta)));
       writeJsonl(path.join(stageDir, 'gaps.jsonl'), gaps);
       fs.writeFileSync(
         path.join(stageDir, 'schema', 'schema-v1.json'),
-        JSON.stringify({ schemaVersion: SCHEMA_VERSION, specVersion: CANONICAL_FORMAT_VERSION, canonicalSource: 'jsonl', dataset_id: dsInfo.datasetId, epoch: dsInfo.epoch, timeZone: 'UTC', snapshotSeq }, null, 2) + '\n',
+        JSON.stringify({ schemaVersion: SCHEMA_VERSION, specVersion: CANONICAL_FORMAT_VERSION, canonicalSource: 'jsonl', dataset_id: dsInfo.datasetId, epoch: dsInfo.epoch, generation_id: dsInfo.generationId, timeZone: 'UTC', snapshotSeq }, null, 2) + '\n',
         'utf8'
       );
 
@@ -104,7 +105,7 @@ export async function exportArchive(store: MemoryCoreStore, outDir: string): Pro
 
       const manifest: CanonicalArchiveManifest = {
         formatVersion: CANONICAL_FORMAT_VERSION, canonicalSource: 'jsonl',
-        dataset_id: dsInfo.datasetId, epoch: dsInfo.epoch, snapshotSeq, createdAt: new Date().toISOString(),
+        dataset_id: dsInfo.datasetId, epoch: dsInfo.epoch, generation_id: dsInfo.generationId, snapshotSeq, createdAt: new Date().toISOString(),
         counts: { owners: owners.length, sources: sources.length, works: works.length, identities: identityRows.length, events: events.length, memories: memories.length, constraints: constraints.length, relations: relations.length, changes: changes.length, tombstones: tombstones.length, artifacts: artifacts.length, gaps: gaps.length },
         files: files.sort((a, b) => a.path.localeCompare(b.path)), mirror,
       };
@@ -148,7 +149,7 @@ export function verifyArchive(archiveDir: string): CanonicalVerifyResult {
   for (const rel of listRelativeFiles(resolved, 'blobs')) {
     if (!fileSet.has(rel)) errors.push(`Unlisted extra blob file in archive: ${rel}`);
   }
-  const base = { formatVersion: manifest.formatVersion, dataset_id: manifest.dataset_id, epoch: manifest.epoch, snapshotSeq: manifest.snapshotSeq, counts: manifest.counts };
+  const base = { formatVersion: manifest.formatVersion, dataset_id: manifest.dataset_id, epoch: manifest.epoch, ...(manifest.generation_id ? { generation_id: manifest.generation_id } : {}), snapshotSeq: manifest.snapshotSeq, counts: manifest.counts };
   if (errors.length > 0) return { ok: false, ...base, mirrorPresent: false, warnings, errors };
 
   validateArchiveJsonlExtensions(resolved);
@@ -289,10 +290,10 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
       if (curInfo.epoch < baseEpoch) store.db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)').run('epoch', String(baseEpoch));
       const nextInfo = bumpDatasetEpoch(store.db, 'restore_fork', targetDsId);
       store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)')
-        .run('*', 'restore_fork', JSON.stringify({ dataset_id: nextInfo.datasetId, importedEpoch, previousEpoch: curInfo.epoch, epoch: nextInfo.epoch, archiveDir: resolved }), nowIso);
+        .run('*', 'restore_fork', JSON.stringify({ dataset_id: nextInfo.datasetId, importedEpoch, previousEpoch: curInfo.epoch, epoch: nextInfo.epoch, generation_id: nextInfo.generationId, importedGenerationId: manifest.generation_id ?? null, archiveDir: resolved }), nowIso);
       return nextInfo;
     });
     store.rebuildFts();
-    return { ok: true, importedEvents, suppressedTombstones, mirrorPresent: verified.mirrorPresent, dataset_id: lineage.datasetId, epoch: lineage.epoch };
+    return { ok: true, importedEvents, suppressedTombstones, mirrorPresent: verified.mirrorPresent, dataset_id: lineage.datasetId, epoch: lineage.epoch, generation_id: lineage.generationId };
   } finally { store.close(); }
 }

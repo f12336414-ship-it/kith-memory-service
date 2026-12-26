@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { startMemoryDaemon } from '../dist/daemon.js';
 import { parseAgyTranscriptFile, parseCodexSessionFile } from '../scripts/sync-harnesses.mjs';
 
@@ -24,7 +25,7 @@ async function rpc(baseUrl, token, method, params) {
 test('harness-client role RBAC, memory_record_event, allowedSensitivities FTS isolation, and sourceId locking', async () => {
   const memDir = tmpDir('kms-harness-client-');
   const owner = 'owner_hc';
-  const cliPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/cli.js');
+  const cliPath = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
   const daemon = await startMemoryDaemon({ dataDir: memDir, port: 0, pollIntervalMs: 5000, registerSignalHandlers: false });
 
   try {
@@ -33,12 +34,15 @@ test('harness-client role RBAC, memory_record_event, allowedSensitivities FTS is
       [cliPath, 'token-issue', memDir, owner, 'harness-client', '--source-id', 'agy_local', '--allowed-sensitivities', 'public,work,private', '--label', 'agy'],
       { encoding: 'utf8' }
     ));
-    assert.deepEqual(agyIssued.auth.allowedSensitivities, ['public', 'work', 'private']);
+    assert.deepEqual(agyIssued.auth.allowedSensitivities, ['public', 'private']);
 
     const codexTok = daemon.authStore.issueToken({
-      ownerId: owner, role: 'harness-client', sourceId: 'codex_local', allowedSensitivities: ['public', 'work', 'private'],
+      ownerId: owner, role: 'harness-client', sourceId: 'codex_local', allowedSensitivities: ['public', 'private'],
     }, 'codex').token;
     const supTok = daemon.authStore.issueToken({ ownerId: owner, role: 'supervisor-reader' }, 'sup').token;
+    const supSensTok = daemon.authStore.issueToken({
+      ownerId: owner, role: 'supervisor-reader', allowedSensitivities: ['public', 'private', 'sensitive'],
+    }, 'sup-sens').token;
     const workerTok = daemon.authStore.issueToken({ ownerId: owner, role: 'work-scoped-reader', workId: 'ws:csdn-ops' }, 'csdn').token;
 
     // 1. Exact 6 tools exposed; memory_forget and /v1/admin/* denied.
@@ -181,7 +185,12 @@ test('harness-client role RBAC, memory_record_event, allowedSensitivities FTS is
     });
     assert.equal(agyBlobRes.status, 403);
 
-    const supVaultRecall = JSON.parse((await rpc(daemon.url, supTok, 'tools/call', {
+    const supDefaultRecall = JSON.parse((await rpc(daemon.url, supTok, 'tools/call', {
+      name: 'memory_recall', arguments: { query: 'vaultsecret', limit: 10 },
+    })).result.content[0].text);
+    assert.equal(supDefaultRecall.items.some((i) => i.id === sensMem.memoryId || i.text.includes('机密记录编号')), false, 'default supervisor-reader must exclude sensitive unless explicitly granted');
+
+    const supVaultRecall = JSON.parse((await rpc(daemon.url, supSensTok, 'tools/call', {
       name: 'memory_recall', arguments: { query: 'vaultsecret', limit: 10 },
     })).result.content[0].text);
     assert.ok(supVaultRecall.items.some((i) => i.id === sensMem.memoryId || i.text.includes('机密记录编号')));

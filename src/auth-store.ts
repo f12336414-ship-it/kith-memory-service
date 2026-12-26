@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { normalizeSensitivityList } from './sensitivity.js';
 import { sha256Hex } from './tokenizer.js';
 import type { AuthContext } from './types.js';
 
@@ -82,6 +83,7 @@ export class AuthStore {
     const tokenPrefix = token.slice(0, 10);
     const id = `tok_${randomUUID()}`;
     const createdAt = new Date().toISOString();
+    const normSens = normalizeSensitivityList(auth.allowedSensitivities);
     const cleanAuth: AuthContext = {
       ownerId: auth.ownerId,
       role: auth.role,
@@ -90,7 +92,7 @@ export class AuthStore {
       ...(auth.restrictedNoPrivate ? { restrictedNoPrivate: true } : {}),
       ...(auth.grantedEventIds?.length ? { grantedEventIds: [...auth.grantedEventIds] } : {}),
       ...(auth.grantedArtifactIds?.length ? { grantedArtifactIds: [...auth.grantedArtifactIds] } : {}),
-      ...(auth.allowedSensitivities?.length ? { allowedSensitivities: [...auth.allowedSensitivities] } : {}),
+      ...(normSens?.length ? { allowedSensitivities: normSens } : {}),
     };
     const record: StoredTokenRecord = {
       id,
@@ -134,7 +136,8 @@ export class AuthStore {
       if (rec.revokedAt || typeof rec.tokenHash !== 'string' || rec.tokenHash.length !== 64) continue;
       const storedBuf = Buffer.from(rec.tokenHash, 'hex');
       if (storedBuf.length === presentedBuf.length && timingSafeEqual(storedBuf, presentedBuf)) {
-        matched = rec.auth;
+        const normSens = normalizeSensitivityList(rec.auth.allowedSensitivities);
+        matched = normSens ? { ...rec.auth, allowedSensitivities: normSens } : rec.auth;
       }
     }
     return matched;

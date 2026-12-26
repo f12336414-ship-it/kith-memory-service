@@ -118,35 +118,43 @@ At `T2 = 2026-03-01T14:00:00Z`, Alice corrects this retroactively (`evt_color_gr
 
 ---
 
-## 4. Sensitivity Classes & Privacy Defaults
+## 4. Orthogonal 3-Level Sensitivity & Compartment Isolation
 
-Every `Identity`, `Event`, `Artifact`, and `Claim` carries a `sensitivity` field with one of four ordered levels (lowest to highest privilege required):
+Every `Identity`, `Event`, `Artifact`, and `Claim` separates **sensitivity** (confidentiality level) from **compartment** (optional workstream/project boundary):
 
-1. `public` — Safe for external sharing and unrestricted indexing.
-2. `work` — Scoped to a specific work/project identity; visible to authorized workers for that scope and supervisors.
-3. `private` — Personal/owner-private data; NEVER exposed to work-scoped or restricted readers.
-4. `sensitive` — Credentials, health, legal, financial, or intimate records; requires explicit elevated grant and MUST NOT be sent to third-party sidecars/LLMs without explicit policy opt-in.
+### 4.1 Three Ordered Sensitivity Levels
 
-### 4.1 Conservative Defaults
+1. `public` — Explicitly shared; safe for cross-compartment worker reads and eligible for default cloud indexing/cognition.
+2. `private` — Default confidentiality level. Inside a compartment `C`, visible to compartment `C` workers and privileged readers. On the uncompartmented personal timeline (`compartment = null`), visible ONLY to privileged readers (NEVER to `work-scoped-reader`).
+3. `sensitive` — Credentials, health, legal, financial, or intimate records; NEVER visible to `work-scoped-reader`, excluded by default for `supervisor-reader` and `harness-client` unless explicitly granted in `allowedSensitivities`, and NEVER sent to cloud sidecars/LLMs without explicit policy opt-in.
 
-When an ingestion source omits `sensitivity`:
-- Records originating in `main` / global personal scope default to **`private`**.
-- Records scoped to a specific `work_id` (non-`main`) default to **`work`**.
-- Unknown or ambiguous scope MUST fail closed to **`private`**.
-- A derived `Claim` inherits at least the maximum `sensitivity` of its `source_event_ids` and `artifact_ids` unless explicitly downgraded by the owner.
+*Legacy v1.0 compatibility:* Older v1.0 bundles (such as `spec/golden/v1`) may contain `"sensitivity": "work"`. Conformant v1 readers and importers MUST normalize legacy `"work"` to `"private"` on read/import while preserving the record's compartment (`work_id` / `applies_to`).
+
+### 4.2 Compartments, Derived Claims & Role Ceilings
+
+- **Compartment normalization:** `null`, `""`, `"main"`, and `"global"` normalize to `compartment = null` (personal timeline). Any other non-empty `work_id` / `applies_to` identifies a compartment `C`.
+- **Conservative defaults:** When an ingestion source omits `sensitivity`, it defaults to **`private`** regardless of compartment.
+- **Derived claim access (`Visible(Derived) ⊆ ⋂ Visible(Sources)`):**
+  - `maxSens` is the maximum sensitivity across all evidence events, existing claim revisions, and referenced artifacts (`public < private < sensitive`).
+  - If all sources share one identical compartment `C` (all `null` or all the same non-null `C`), the derived claim inherits `{ compartment: C, sensitivity: maxSens }`.
+  - If sources span 2 or more distinct compartments (e.g. `A + B` or `null + A`), the derived claim collapses to `{ compartment: null, sensitivity: max(maxSens, 'private') }` — NEVER widening `A:public + B:public` into `null:public`.
+- **Role sensitivity ceilings:**
+  - `work-scoped-reader`: hard ceiling `['public', 'private']` ONLY inside its own compartment `C`, or `(compartment === null && sensitivity === 'public')` — NEVER `null + private` and NEVER `sensitive`, even if token configuration omits `allowedSensitivities`.
+  - `supervisor-reader` / `harness-client`: default `['public', 'private']`; `sensitive` is readable ONLY when explicitly granted in `allowedSensitivities`.
 
 ---
 
-## 5. History Lineage: `dataset_id` & Monotonic `epoch`
+## 5. History Lineage: `dataset_id`, Monotonic `epoch`, and `generation_id`
 
-Every bundle `manifest.json` and every `Change` log entry carries:
+Every bundle `manifest.json`, `schema/schema-v1.json`, and `Change` log entry carries:
 - `dataset_id`: stable identifier of the canonical dataset lineage (e.g., `ds_alice_canonical`).
 - `epoch`: strictly positive integer (`>= 1`) identifying the monotonic history generation.
+- `generation_id`: opaque unique generation token (`gen_<uuid>`) persisted in store metadata.
 
 **Rules:**
-1. Normal appends increment `seq` monotonically within `(owner_id, dataset_id, epoch)`.
-2. Any **restore from backup**, **rollback**, **rewriting compaction**, or **dataset fork** MUST increment `epoch` by at least `+1` (and for forks, assign a new `dataset_id` or increment `epoch` as declared in lineage metadata).
-3. Consumer sync cursors MUST bind `(dataset_id, epoch, seq)`. If a consumer presents a cursor whose `dataset_id` or `epoch` does not match the current store, the store MUST reject incremental catch-up with a cursor-invalidated error (`EPOCH_MISMATCH`), forcing the consumer to reconcile from a snapshot/full catch-up and preventing silent gaps or resurrections.
+1. Normal appends increment `seq` monotonically within `(owner_id, dataset_id, epoch, generation_id)`.
+2. A fresh `generation_id` MUST be generated on DB initialization, on EVERY restore/import (`importArchive`), and on EVERY epoch bump (`bumpDatasetEpoch`). Restoring the exact same `epoch=1` backup twice yields two distinct `generation_id` values even when both resulting stores have `epoch=2`.
+3. Consumer sync cursors and engine states MUST bind `(dataset_id, epoch, generation_id, seq)`. If a consumer presents a mismatched `dataset_id`, `epoch`, or `generation_id` (via sync/changes query parameters or `X-Memory-Expected-Generation` / `expected_generation_id` on event writes), the store MUST reject the request with HTTP `409 EPOCH_MISMATCH` carrying the live `{ datasetId, epoch, generationId, committedSeq }`.
 
 ---
 
@@ -219,7 +227,7 @@ Each engine adapter MUST declare a static capability manifest:
 - `supportsReflect: boolean`
 - `supportsHardDelete: boolean`
 - `supportsVerifyRemoval: boolean` (required for autonomous forget certification; engines returning `false` must be quarantined or rebuilt on forget)
-- `maxSensitivityAllowed: "public" | "work" | "private" | "sensitive"`
+- `maxSensitivityAllowed: "public" | "private" | "sensitive"`
 - `supportsBitemporalFilter: boolean`
 
 ### 8.2 Dual Privacy & Verification Gates

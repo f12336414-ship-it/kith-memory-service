@@ -18,6 +18,8 @@ from typing import Any
 
 SUPPORTED_MAJOR_VERSION = 1
 SUPPORTED_CRITICAL_EXTENSIONS: frozenset[str] = frozenset()
+CANONICAL_SENSITIVITIES: frozenset[str] = frozenset({"public", "private", "sensitive"})
+LEGACY_SENSITIVITY_MAP: dict[str, str] = {"work": "private"}
 SEMVER_RE = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
     r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
@@ -49,6 +51,18 @@ def normalize_digest(raw: str) -> str:
     if value.startswith("sha256:"):
         value = value[7:]
     return value
+
+
+def normalize_sensitivity(raw: Any) -> tuple[str, bool, str | None]:
+    if raw is None:
+        return "private", False, None
+    if isinstance(raw, str):
+        val = raw.strip()
+        if val in CANONICAL_SENSITIVITIES:
+            return val, False, None
+        if val in LEGACY_SENSITIVITY_MAP:
+            return LEGACY_SENSITIVITY_MAP[val], True, None
+    return "private", False, f"invalid sensitivity {raw!r}; expected public, private, or sensitive"
 
 
 def parse_iso_utc(raw: str) -> datetime:
@@ -252,6 +266,7 @@ def verify_bundle(archive_dir: Path) -> dict[str, Any]:
             "formatVersion": None,
             "dataset_id": None,
             "epoch": None,
+            "generation_id": None,
             "snapshotSeq": 0,
             "errors": [str(exc)],
             "warnings": [],
@@ -265,10 +280,13 @@ def verify_bundle(archive_dir: Path) -> dict[str, Any]:
 
     dataset_id = manifest.get("dataset_id")
     epoch = manifest.get("epoch")
+    generation_id = manifest.get("generation_id")
     if not isinstance(dataset_id, str) or not dataset_id.strip():
         errors.append("manifest.dataset_id must be a non-empty string")
     if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 1:
         errors.append("manifest.epoch must be an integer >= 1")
+    if generation_id is not None and (not isinstance(generation_id, str) or not generation_id.strip()):
+        errors.append("manifest.generation_id must be a non-empty string when present")
 
     inspect_extensions(manifest, "manifest.json", errors, unknown_optional)
 
@@ -327,9 +345,16 @@ def verify_bundle(archive_dir: Path) -> dict[str, Any]:
     elif mirror is not None:
         warnings.append("Optional snapshot.db mirror listed in manifest but absent; verified canonical JSONL + blobs")
 
+    legacy_work_sensitivity_count = 0
     for filename in JSONL_FILES:
         for idx, row in enumerate(data[filename], start=1):
             inspect_extensions(row, f"{filename}:{idx}", errors, unknown_optional)
+            if filename in ("events.jsonl", "memories.jsonl", "artifacts.jsonl", "identities.jsonl") and "sensitivity" in row:
+                _norm, is_legacy, sens_err = normalize_sensitivity(row.get("sensitivity"))
+                if sens_err:
+                    errors.append(f"{filename}:{idx}: {sens_err}")
+                elif is_legacy:
+                    legacy_work_sensitivity_count += 1
 
     tomb_set = build_tombstone_set(data["tombstones.jsonl"])
 
@@ -409,6 +434,10 @@ def verify_bundle(archive_dir: Path) -> dict[str, Any]:
         elif target_id and target_id not in id_map:
             errors.append(f"Identity {iid!r} redirects to unknown identity {target_id!r}")
 
+    if legacy_work_sensitivity_count > 0:
+        warnings.append(
+            f"Normalized {legacy_work_sensitivity_count} legacy 'work' sensitivity value(s) to 'private'"
+        )
     if unknown_optional:
         warnings.append(
             "Preserved unknown optional extension namespace(s): "
@@ -421,6 +450,7 @@ def verify_bundle(archive_dir: Path) -> dict[str, Any]:
         "formatVersion": manifest.get("formatVersion"),
         "dataset_id": dataset_id,
         "epoch": epoch,
+        "generation_id": generation_id,
         "snapshotSeq": manifest.get("snapshotSeq", 0),
         "errors": errors,
         "warnings": warnings,
@@ -482,7 +512,7 @@ def timeline_bundle(
             "kind": ev.get("kind"),
             "actor": ev.get("actor"),
             "body": ev.get("body"),
-            "sensitivity": ev.get("sensitivity"),
+            "sensitivity": normalize_sensitivity(ev.get("sensitivity"))[0],
             "source_id": src_id,
             "resolved_source_id": resolved_src,
             "work_id": work_id,
@@ -502,6 +532,7 @@ def timeline_bundle(
         "ok": True,
         "dataset_id": manifest.get("dataset_id"),
         "epoch": manifest.get("epoch"),
+        "generation_id": manifest.get("generation_id"),
         "filters": {"owner": owner, "asOf": as_of, "knownAt": known_at, "limit": limit},
         "count": len(items),
         "items": items,
@@ -570,7 +601,7 @@ def query_bundle(
             "value": claim.get("value"),
             "applies_to": applies_to,
             "resolved_applies_to": resolved_scope,
-            "sensitivity": claim.get("sensitivity"),
+            "sensitivity": normalize_sensitivity(claim.get("sensitivity"))[0],
             "basis": claim.get("basis"),
             "status": claim.get("status"),
             "valid_from": claim.get("valid_from"),
@@ -606,7 +637,7 @@ def query_bundle(
             "event_id": ev.get("event_id"),
             "kind": ev.get("kind"),
             "body": ev.get("body"),
-            "sensitivity": ev.get("sensitivity"),
+            "sensitivity": normalize_sensitivity(ev.get("sensitivity"))[0],
             "work_id": work_id,
             "resolved_work_id": resolved_work,
             "occurred_at": ev.get("occurred_at"),
@@ -621,6 +652,7 @@ def query_bundle(
         "term": term,
         "dataset_id": manifest.get("dataset_id"),
         "epoch": manifest.get("epoch"),
+        "generation_id": manifest.get("generation_id"),
         "filters": {"owner": owner, "asOf": as_of, "knownAt": known_at},
         "claimValues": [c["value"] for c in matched_claims],
         "claims": matched_claims,
@@ -713,6 +745,7 @@ def trace_bundle(archive_dir: Path, kind: str, target_id: str) -> dict[str, Any]
         "ok": True,
         "dataset_id": manifest.get("dataset_id"),
         "epoch": manifest.get("epoch"),
+        "generation_id": manifest.get("generation_id"),
         "kind": norm_kind,
         "id": target_id,
         "redirectChain": redirect_chain if redirect_chain else None,
@@ -772,7 +805,9 @@ def emit(payload: dict[str, Any], as_json: bool) -> None:
             print(f"  Redirects: {' -> '.join(payload['redirectChain'])}")
         print(f"  Relations: {len(payload['relations'])}, Events: {len(payload['linkedEvents'])}, Artifacts: {len(payload['linkedArtifacts'])}, Claims: {len(payload['linkedClaims'])}")
     else:
-        print(f"OK formatVersion={payload.get('formatVersion')} dataset={payload.get('dataset_id')} epoch={payload.get('epoch')}")
+        gen = payload.get("generation_id")
+        gen_suffix = f" generation={gen}" if gen else ""
+        print(f"OK formatVersion={payload.get('formatVersion')} dataset={payload.get('dataset_id')} epoch={payload.get('epoch')}{gen_suffix}")
         for w in payload.get("warnings", []):
             print(f"WARN: {w}")
 

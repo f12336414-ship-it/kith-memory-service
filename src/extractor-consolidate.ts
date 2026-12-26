@@ -3,9 +3,14 @@ import type { ExtractedMemoryCandidate } from './cognition-types.js';
 import { verifyCognitionCandidate } from './cognition-verifier.js';
 import { extractTopicTokens, hasTopicOverlap, textMentionsAlias } from './directives.js';
 import { mapMemoryRow } from './row-mappers.js';
-import { correctMemoryNoTx, createMemoryNoTx, withdrawMemoryNoTx } from './store-mutations-inner.js';
+import {
+  correctMemoryNoTx,
+  createMemoryNoTx,
+  resolveClaimAccessInTx,
+  withdrawMemoryNoTx,
+} from './store-mutations-inner.js';
 import type { MemoryCoreStore } from './store.js';
-import { sha256Hex } from './tokenizer.js';
+import { sha256Hex, tokenizeForFts } from './tokenizer.js';
 import type { EventRecord, MemoryRecord } from './types.js';
 
 export type { ExtractedMemoryCandidate };
@@ -63,11 +68,13 @@ function findMatchingActiveMemory(
 
   if (cand.kind === 'rule') {
     const tokens = extractTopicTokens(cand.value);
+    const candTargetSuffix = cand.subjectKey.split(':').pop();
     const rules = store.db.prepare(
       `SELECT * FROM memories WHERE owner_id = ? AND kind = 'rule' AND applies_to = ? AND status = 'active' ORDER BY seq DESC LIMIT 20`
     ).all(ownerId, cand.appliesTo) as Array<Record<string, unknown>>;
     for (const r of rules) {
       const m = mapMemoryRow(r);
+      if (candTargetSuffix && m.subjectKey.split(':').pop() !== candTargetSuffix) continue;
       if (hasTopicOverlap(tokens, extractTopicTokens(`${m.subject} ${m.value}`))) return m;
     }
   }
@@ -141,6 +148,7 @@ function consolidateCandidatesWithWriters(
         subject: cand.subject,
         value: cand.value,
         appliesTo: cand.appliesTo,
+        sensitivity: cand.sensitivity,
         basis: cand.basis,
         generatorVersion: cand.generatorVersion,
         validFrom: cand.validFrom,
@@ -161,10 +169,23 @@ function consolidateCandidatesWithWriters(
       const merged = existing.sourceEventIds.includes(event.eventId)
         ? existing.sourceEventIds
         : [...existing.sourceEventIds, event.eventId];
-      store.db.prepare('UPDATE memories SET source_event_ids_json = ? WHERE owner_id = ? AND memory_id = ? AND revision = ?')
-        .run(JSON.stringify(merged), ownerId, existing.memoryId, existing.revision);
+      const access = resolveClaimAccessInTx(
+        store.db, ownerId, merged, existing.artifactIds, existing.appliesTo, cand.sensitivity, existing
+      );
+      const accessChanged = access.appliesTo !== existing.appliesTo || access.sensitivity !== existing.sensitivity;
+      store.db.prepare('UPDATE memories SET source_event_ids_json = ?, applies_to = ?, sensitivity = ? WHERE owner_id = ? AND memory_id = ? AND revision = ?')
+        .run(JSON.stringify(merged), access.appliesTo, access.sensitivity, ownerId, existing.memoryId, existing.revision);
       store.db.prepare(`INSERT OR IGNORE INTO relations (owner_id, from_kind, from_id, type, to_kind, to_id, created_at) VALUES (?, 'memory', ?, 'evidenced_by', 'event', ?, ?)`)
         .run(ownerId, existing.memoryId, event.eventId, nowIso);
+      if (accessChanged) {
+        store.db.prepare('DELETE FROM memories_fts WHERE owner_id = ? AND memory_id = ? AND revision = ?')
+          .run(ownerId, existing.memoryId, existing.revision);
+        store.db.prepare('INSERT INTO memories_fts (memory_id, revision, owner_id, applies_to, tokens) VALUES (?, ?, ?, ?, ?)')
+          .run(existing.memoryId, existing.revision, ownerId, access.appliesTo, tokenizeForFts(`${existing.subject} ${existing.value}`));
+        const reclassSeq = store.nextSeq(ownerId);
+        store.recordChange(ownerId, reclassSeq, 'memory', existing.memoryId, 'memory_reclassified', existing.revision, null, nowIso);
+        store.enqueueJob(ownerId, 'memory', existing.memoryId, existing.revision, 'regenerate_memory', nowIso);
+      }
       summary.deduplicated += 1;
       continue;
     }
@@ -185,6 +206,7 @@ function consolidateCandidatesWithWriters(
       value: cand.value,
       subject: cand.subject,
       appliesTo: cand.appliesTo,
+      sensitivity: cand.sensitivity,
       basis: cand.basis,
       effectiveFrom: cand.validFrom,
       generatorVersion: cand.generatorVersion,

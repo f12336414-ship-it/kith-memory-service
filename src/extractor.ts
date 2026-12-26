@@ -11,6 +11,11 @@ import { parseMetadataCandidates } from './cognition-proposals.js';
 import {
   consolidateExtractedCandidates, type ConsolidationSummary,
 } from './extractor-consolidate.js';
+import {
+  deriveClaimAccess,
+  normalizeCompartment,
+  reconcileClaimAccess,
+} from './sensitivity.js';
 import type { MemoryCoreStore } from './store.js';
 import type { EventRecord } from './types.js';
 
@@ -70,18 +75,28 @@ export class RuleBasedMemoryExtractor implements MemoryExtractorAdapter {
     if (event.deletedAt || !event.body || !event.body.trim()) return [];
     if (event.kind.startsWith('playbook_')) return [];
 
+    const baseAccess = deriveClaimAccess([{
+      sensitivity: event.sensitivity,
+      compartment: normalizeCompartment(event.context?.workId),
+    }]);
+    const bindAccess = (c: ExtractedMemoryCandidate): ExtractedMemoryCandidate => {
+      const rec = reconcileClaimAccess(baseAccess, c.appliesTo, c.sensitivity);
+      return { ...c, appliesTo: rec.appliesTo, sensitivity: rec.sensitivity };
+    };
+
     const metaCandidates = parseMetadataCandidates(event);
-    if (metaCandidates.length > 0) return metaCandidates;
+    if (metaCandidates.length > 0) return metaCandidates.map(bindAccess);
 
     const body = event.body.trim();
-    if (event.kind === 'memory_doc') return this.extractFromMemoryDoc(event, body);
+    if (event.kind === 'memory_doc') return this.extractFromMemoryDoc(event, body).map(bindAccess);
     if (event.kind !== 'user_message' && event.kind !== 'chat.user' && event.kind !== 'constraint' && event.kind !== 'decision') {
       return [];
     }
 
     const out: ExtractedMemoryCandidate[] = [];
     const indexByKey = new Map<string, number>();
-    const push = (c: ExtractedMemoryCandidate) => {
+    const push = (rawCand: ExtractedMemoryCandidate) => {
+      const c = bindAccess(rawCand);
       const k = `${c.subjectKey}|${c.appliesTo}`;
       const existingIdx = indexByKey.get(k);
       if (existingIdx !== undefined) {

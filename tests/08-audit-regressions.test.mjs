@@ -5,6 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { exportArchive, exportTombstoneLog } from '../dist/archive.js';
 import { exportTombstoneCheckpoint } from '../dist/archive-helpers.js';
 import { listApplicableActiveConstraints, resolveDirectiveTargets } from '../dist/constraints.js';
@@ -309,7 +310,7 @@ test('P1 #7: CLI import validates --tombstone-checkpoint and rejects stale tombs
     exportTombstoneCheckpoint(store, cpPath);
     store.close();
 
-    const cliPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/cli.js');
+    const cliPath = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
     assert.throws(() => execFileSync(process.execPath, [cliPath, 'import', arcDir, restoreBad, '--tombstones', staleTomb, '--tombstone-checkpoint', cpPath], { stdio: 'pipe' }));
     const out = JSON.parse(execFileSync(process.execPath, [cliPath, 'import', arcDir, restoreGood, '--tombstones', freshTomb, '--tombstone-checkpoint', cpPath], { encoding: 'utf8' }));
     assert.equal(out.ok, true);

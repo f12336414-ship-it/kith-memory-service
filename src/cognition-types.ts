@@ -1,4 +1,4 @@
-import type { MemoryBasis } from './types.js';
+import type { MemoryBasis, Sensitivity } from './types.js';
 
 export type ClauseModality = 'committed' | 'hypothetical' | 'question' | 'quoted' | 'rejected' | 'tentative';
 
@@ -23,6 +23,7 @@ export interface ExtractedMemoryCandidate {
   subject: string;
   value: string;
   appliesTo: string;
+  sensitivity?: Sensitivity;
   basis: MemoryBasis;
   generatorVersion: string;
   validFrom: string;
@@ -43,6 +44,8 @@ export interface DigestRecord {
   summary: string;
   memoryIds: string[];
   sourceEventIds: string[];
+  sensitivity: Sensitivity;
+  compartment: string | null;
   updatedAt: string;
 }
 

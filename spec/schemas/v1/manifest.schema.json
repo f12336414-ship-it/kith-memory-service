@@ -31,6 +31,11 @@
       "type": "integer",
       "minimum": 1
     },
+    "generation_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Unique generation identifier (e.g. gen_<uuid>) regenerated on DB init, every restore/import, and every epoch bump."
+    },
     "snapshotSeq": {
       "type": "integer",
       "minimum": 0
