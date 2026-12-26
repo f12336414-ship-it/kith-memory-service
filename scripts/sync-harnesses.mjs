@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Zero-dependency incremental transcript sync for AGY and Codex -> kith-memory-service.
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -47,35 +48,84 @@ function extractTextFromContent(content) {
   return parts.join('\n').trim();
 }
 
+export function firstLineHash(filePath) {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const chunks = [];
+    const buf = Buffer.alloc(4096);
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      const nl = buf.subarray(0, n).indexOf(0x0a);
+      if (nl >= 0) {
+        chunks.push(buf.subarray(0, nl));
+        break;
+      }
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    const line = Buffer.concat(chunks).toString('utf8').replace(/\r$/, '');
+    if (line.length === 0) return null;
+    return createHash('sha256').update(line).digest('hex');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function parseAgyTranscriptFile(filePath, convId, startLine = 0) {
   const raw = fs.readFileSync(filePath, 'utf8');
   const lines = raw.split(/\r?\n/);
   const events = [];
+  const eventLines = [];
+  const seenStepRoles = new Map();
   const totalLines = lines.length > 0 && lines[lines.length - 1] === '' ? lines.length - 1 : lines.length;
+  let lastParsedLine = Math.min(startLine, totalLines);
+  const fileMtimeIso = new Date(fs.statSync(filePath).mtimeMs).toISOString();
 
-  for (let i = startLine; i < totalLines; i += 1) {
+  for (let i = 0; i < totalLines; i += 1) {
     const line = lines[i].trim();
-    if (!line) continue;
+    if (!line) {
+      if (i >= startLine) lastParsedLine = i + 1;
+      continue;
+    }
     let obj;
     try { obj = JSON.parse(line); }
-    catch { continue; }
-    if (!obj || typeof obj !== 'object') continue;
+    catch {
+      if (i >= startLine && i === totalLines - 1) break;
+      if (i >= startLine) lastParsedLine = i + 1;
+      continue;
+    }
+    if (!obj || typeof obj !== 'object') {
+      if (i >= startLine) lastParsedLine = i + 1;
+      continue;
+    }
     const type = obj.type;
-    if (type !== 'USER_INPUT' && type !== 'PLANNER_RESPONSE') continue;
+    if (type !== 'USER_INPUT' && type !== 'PLANNER_RESPONSE') {
+      if (i >= startLine) lastParsedLine = i + 1;
+      continue;
+    }
 
     const text = type === 'USER_INPUT'
       ? cleanUserText(typeof obj.content === 'string' ? obj.content : (typeof obj.text === 'string' ? obj.text : ''))
       : (typeof obj.content === 'string' ? obj.content.trim() : '');
-    if (!text) continue;
+    if (!text) {
+      if (i >= startLine) lastParsedLine = i + 1;
+      continue;
+    }
 
     const role = type === 'USER_INPUT' ? 'user' : 'assistant';
     const stepIndex = Number.isInteger(obj.step_index) ? obj.step_index : i;
+    const dupKey = `${stepIndex}:${role}`;
+    const occ = seenStepRoles.get(dupKey) ?? 0;
+    seenStepRoles.set(dupKey, occ + 1);
+    if (i < startLine) continue;
+
     const occurredAt = typeof obj.created_at === 'string' && obj.created_at.trim()
       ? obj.created_at.trim()
-      : new Date(fs.statSync(filePath).mtimeMs).toISOString();
+      : fileMtimeIso;
+    const suffix = occ === 0 ? '' : `:dup:${occ}`;
 
     events.push({
-      sourceEventId: `agy:${convId}:step:${stepIndex}:${role}`,
+      sourceEventId: `agy:${convId}:step:${stepIndex}:${role}${suffix}`,
       kind: role === 'user' ? 'chat.user' : 'chat.assistant',
       actor: role,
       body: text,
@@ -83,42 +133,66 @@ export function parseAgyTranscriptFile(filePath, convId, startLine = 0) {
       sensitivity: 'private',
       context: { conversationId: convId, originScope: 'agy_local', workId: 'main' },
     });
+    eventLines.push(i + 1);
+    lastParsedLine = i + 1;
   }
-  return { events, totalLines };
+  return { events, eventLines, totalLines, lastParsedLine };
 }
 
 export function parseCodexSessionFile(filePath, startLine = 0) {
   const raw = fs.readFileSync(filePath, 'utf8');
   const lines = raw.split(/\r?\n/);
   const events = [];
+  const eventLines = [];
   const totalLines = lines.length > 0 && lines[lines.length - 1] === '' ? lines.length - 1 : lines.length;
+  let lastParsedLine = Math.min(startLine, totalLines);
   let sessionId = path.basename(filePath, '.jsonl');
+  const fileMtimeIso = new Date(fs.statSync(filePath).mtimeMs).toISOString();
 
   for (let i = 0; i < totalLines; i += 1) {
     const line = lines[i].trim();
-    if (!line) continue;
+    if (!line) {
+      if (i >= startLine) lastParsedLine = i + 1;
+      continue;
+    }
     let obj;
     try { obj = JSON.parse(line); }
-    catch { continue; }
-    if (!obj || typeof obj !== 'object') continue;
+    catch {
+      if (i >= startLine && i === totalLines - 1) break;
+      if (i >= startLine) lastParsedLine = i + 1;
+      continue;
+    }
+    if (!obj || typeof obj !== 'object') {
+      if (i >= startLine) lastParsedLine = i + 1;
+      continue;
+    }
     if (obj.type === 'session_meta' && obj.payload && typeof obj.payload === 'object') {
       const sid = obj.payload.session_id || obj.payload.id;
       if (typeof sid === 'string' && sid.trim()) sessionId = sid.trim();
+      if (i >= startLine) lastParsedLine = i + 1;
       continue;
     }
     if (i < startLine) continue;
-    if (obj.type !== 'response_item' || !obj.payload || typeof obj.payload !== 'object') continue;
-    if (obj.payload.type !== 'message') continue;
+    if (obj.type !== 'response_item' || !obj.payload || typeof obj.payload !== 'object' || obj.payload.type !== 'message') {
+      lastParsedLine = i + 1;
+      continue;
+    }
     const role = obj.payload.role;
-    if (role !== 'user' && role !== 'assistant') continue;
+    if (role !== 'user' && role !== 'assistant') {
+      lastParsedLine = i + 1;
+      continue;
+    }
 
     const extracted = extractTextFromContent(obj.payload.content);
     const text = role === 'user' ? cleanUserText(extracted) : extracted;
-    if (!text) continue;
+    if (!text) {
+      lastParsedLine = i + 1;
+      continue;
+    }
 
     const occurredAt = typeof obj.timestamp === 'string' && obj.timestamp.trim()
       ? obj.timestamp.trim()
-      : new Date(fs.statSync(filePath).mtimeMs).toISOString();
+      : fileMtimeIso;
 
     events.push({
       sourceEventId: `codex:${sessionId}:line:${i + 1}:${role}`,
@@ -129,8 +203,10 @@ export function parseCodexSessionFile(filePath, startLine = 0) {
       sensitivity: 'private',
       context: { conversationId: sessionId, originScope: 'codex_local', workId: 'main' },
     });
+    eventLines.push(i + 1);
+    lastParsedLine = i + 1;
   }
-  return { events, totalLines };
+  return { events, eventLines, totalLines, lastParsedLine };
 }
 
 function collectAgyFiles(agyRoot, sinceMs) {
@@ -142,7 +218,7 @@ function collectAgyFiles(agyRoot, sinceMs) {
     if (!fs.existsSync(p)) continue;
     const st = fs.statSync(p);
     if (sinceMs && st.mtimeMs < sinceMs) continue;
-    out.push({ path: p, convId: entry.name, mtimeMs: st.mtimeMs, size: st.size });
+    out.push({ path: p, convId: entry.name, mtimeMs: st.mtimeMs, size: st.size, ino: st.ino });
   }
   return out.sort((a, b) => a.mtimeMs - b.mtimeMs);
 }
@@ -157,7 +233,7 @@ function collectCodexFiles(codexRoot, sinceMs) {
       else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
         const st = fs.statSync(p);
         if (sinceMs && st.mtimeMs < sinceMs) continue;
-        out.push({ path: p, mtimeMs: st.mtimeMs, size: st.size });
+        out.push({ path: p, mtimeMs: st.mtimeMs, size: st.size, ino: st.ino });
       }
     }
   };
@@ -192,25 +268,44 @@ async function postBatch(baseUrl, token, sourceId, events) {
   return res.json();
 }
 
-async function syncTarget({ harness, files, stateFiles, dryRun, baseUrl, token, sourceId, maxEvents }) {
+async function syncTarget({ harness, files, state, stateFile, dryRun, baseUrl, token, sourceId, maxEvents }) {
+  const stateFiles = state.files;
   let discovered = 0;
   let sent = 0;
   let inserted = 0;
   let deduplicated = 0;
+  let conflicts = 0;
+  let tombstoned = 0;
+  let missingArtifact = 0;
   let filesScanned = 0;
 
   for (const f of files) {
+    if (maxEvents !== undefined && discovered >= maxEvents) break;
     const prev = stateFiles[f.path];
-    if (prev && prev.mtimeMs === f.mtimeMs && prev.size === f.size) continue;
-    const startLine = prev && prev.size <= f.size ? (prev.syncedLines ?? 0) : 0;
+    const fHash = firstLineHash(f.path);
+    if (
+      prev && !prev.partial
+      && prev.mtimeMs === f.mtimeMs
+      && prev.size === f.size
+      && prev.ino === f.ino
+      && prev.firstLineHash === fHash
+    ) continue;
+    const rotated = !prev || prev.size > f.size || prev.ino !== f.ino || prev.firstLineHash !== fHash;
+    const startLine = rotated ? 0 : (prev.syncedLines ?? 0);
     const parsed = harness === 'agy'
       ? parseAgyTranscriptFile(f.path, f.convId, startLine)
       : parseCodexSessionFile(f.path, startLine);
     filesScanned += 1;
     let events = parsed.events;
+    let eventLines = parsed.eventLines;
+    let truncated = false;
     if (maxEvents !== undefined) {
       const remaining = Math.max(0, maxEvents - discovered);
-      events = events.slice(0, remaining);
+      if (events.length > remaining) {
+        events = events.slice(0, remaining);
+        eventLines = eventLines.slice(0, remaining);
+        truncated = true;
+      }
     }
     discovered += events.length;
     if (dryRun) {
@@ -226,13 +321,25 @@ async function syncTarget({ harness, files, stateFiles, dryRun, baseUrl, token, 
         for (const item of r.results ?? []) {
           if (item.status === 'inserted') inserted += 1;
           else if (item.status === 'deduplicated') deduplicated += 1;
+          else if (item.status === 'conflict') conflicts += 1;
+          else if (item.status === 'tombstoned') tombstoned += 1;
+          else if (item.status === 'missing_artifact') missingArtifact += 1;
         }
       }
     }
-    stateFiles[f.path] = { mtimeMs: f.mtimeMs, size: f.size, syncedLines: parsed.totalLines };
+    const hasTrailingIncomplete = parsed.lastParsedLine < parsed.totalLines;
+    const syncedLines = truncated
+      ? (eventLines.length > 0 ? eventLines[eventLines.length - 1] : startLine)
+      : parsed.lastParsedLine;
+    const partial = truncated || hasTrailingIncomplete;
+    stateFiles[f.path] = { mtimeMs: f.mtimeMs, size: f.size, ino: f.ino, firstLineHash: fHash, syncedLines, partial };
+    if (stateFile) writeJsonAtomic(stateFile, state);
     if (maxEvents !== undefined && discovered >= maxEvents) break;
   }
-  return { harness, filesTotal: files.length, filesScanned, discovered, sent, inserted, deduplicated };
+  return {
+    harness, filesTotal: files.length, filesScanned, discovered, sent,
+    inserted, deduplicated, conflicts, tombstoned, missingArtifact,
+  };
 }
 
 async function main() {
@@ -243,31 +350,40 @@ async function main() {
   }
   const dryRun = args.includes('--dry-run');
   const baseUrl = flagValue(args, '--base-url') ?? 'http://127.0.0.1:3195';
-  const envFile = flagValue(args, '--env-file') ?? path.join(os.homedir(), '.config', 'kith-memory', 'clients.env');
+  const defaultSyncEnv = path.join(os.homedir(), '.config', 'kith-memory', 'sync-clients.env');
+  const defaultFallbackEnv = path.join(os.homedir(), '.config', 'kith-memory', 'clients.env');
+  const envFile = flagValue(args, '--env-file') ?? (fs.existsSync(defaultSyncEnv) ? defaultSyncEnv : defaultFallbackEnv);
   const stateFile = flagValue(args, '--state-file') ?? path.join(os.homedir(), '.config', 'kith-memory', 'harness-sync-state.json');
   const sinceDaysRaw = flagValue(args, '--since-days');
   const sinceDays = sinceDaysRaw !== undefined ? Number(sinceDaysRaw) : undefined;
   const sinceMs = Number.isFinite(sinceDays) && sinceDays > 0 ? Date.now() - sinceDays * 86_400_000 : undefined;
   const limitRaw = flagValue(args, '--limit');
-  const maxEvents = limitRaw !== undefined && Number.isFinite(Number(limitRaw)) ? Math.max(1, Math.trunc(Number(limitRaw))) : undefined;
+  let maxEvents;
+  if (limitRaw !== undefined) {
+    const parsedLimit = Number(limitRaw);
+    if (!Number.isInteger(parsedLimit) || parsedLimit <= 0) {
+      throw new Error('--limit must be a positive integer');
+    }
+    maxEvents = parsedLimit;
+  }
 
   const state = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : { version: 1, files: {} };
   if (!state.files || typeof state.files !== 'object') state.files = {};
 
   const summary = { ok: true, dryRun, baseUrl, results: [] };
   if (harness === 'agy' || harness === 'all') {
-    const agyFiles = collectAgyFiles(path.join(os.homedir(), '.gemini', 'antigravity', 'brain'), sinceMs);
+    const agyFiles = collectAgyFiles(flagValue(args, '--agy-root') ?? path.join(os.homedir(), '.gemini', 'antigravity', 'brain'), sinceMs);
     const token = dryRun ? undefined : loadEnvValue(envFile, 'MEMORY_CLIENT_AGY_TOKEN');
     summary.results.push(await syncTarget({
-      harness: 'agy', files: agyFiles, stateFiles: state.files,
+      harness: 'agy', files: agyFiles, state, stateFile,
       dryRun, baseUrl, token, sourceId: 'agy_local', maxEvents,
     }));
   }
   if (harness === 'codex' || harness === 'all') {
-    const codexFiles = collectCodexFiles(path.join(os.homedir(), '.codex', 'sessions'), sinceMs);
+    const codexFiles = collectCodexFiles(flagValue(args, '--codex-root') ?? path.join(os.homedir(), '.codex', 'sessions'), sinceMs);
     const token = dryRun ? undefined : loadEnvValue(envFile, 'MEMORY_CLIENT_CODEX_TOKEN');
     summary.results.push(await syncTarget({
-      harness: 'codex', files: codexFiles, stateFiles: state.files,
+      harness: 'codex', files: codexFiles, state, stateFile,
       dryRun, baseUrl, token, sourceId: 'codex_local', maxEvents,
     }));
   }

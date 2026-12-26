@@ -50,13 +50,18 @@ export function canReadArtifact(
 ): boolean {
   if (auth.restrictedNoPrivate) return false;
   if (artifactSensitivity !== undefined && !canReadSensitivity(auth, artifactSensitivity)) return false;
-  if (isPrivilegedReader(auth)) return true;
-  if (auth.grantedArtifactIds?.includes(artifactId)) return true;
+  if (isPrivilegedReader(auth) && !auth.allowedSensitivities?.length) return true;
+  if (auth.grantedArtifactIds?.includes(artifactId) && !auth.allowedSensitivities?.length) return true;
   const linked = store.db.prepare(
     `SELECT e.event_id, e.sensitivity, c.work_id FROM relations r
      JOIN events e ON r.from_kind = 'event' AND e.event_id = r.from_id AND e.deleted_at IS NULL
      LEFT JOIN event_context c ON c.event_id = e.event_id
      WHERE r.owner_id = ? AND r.to_kind = 'artifact' AND r.to_id = ?`
   ).all(ownerId, artifactId) as Array<{ event_id: string; sensitivity: Sensitivity | null; work_id: string | null }>;
+  if (auth.allowedSensitivities?.length && linked.length > 0 && !linked.every((l) => canReadSensitivity(auth, l.sensitivity))) {
+    return false;
+  }
+  if (isPrivilegedReader(auth)) return true;
+  if (auth.grantedArtifactIds?.includes(artifactId)) return true;
   return linked.some((l) => canReadEvent(auth, l.event_id, l.work_id) && canReadSensitivity(auth, l.sensitivity));
 }

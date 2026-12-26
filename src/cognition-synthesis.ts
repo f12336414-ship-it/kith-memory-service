@@ -66,7 +66,7 @@ function domainOfSubjectKey(subjectKey: string): string {
 export function consolidateOwnerMemory(store: MemoryCoreStore, ownerId: string): ConsolidationReport {
   const nowIso = new Date().toISOString();
   const rows = store.db.prepare(
-    `SELECT * FROM memories WHERE owner_id = ? AND status IN ('active', 'superseded') ORDER BY seq ASC, revision ASC`
+    `SELECT * FROM memories WHERE owner_id = ? AND status IN ('active', 'superseded') AND sensitivity != 'sensitive' ORDER BY seq ASC, revision ASC`
   ).all(ownerId) as Array<Record<string, unknown>>;
   const allMems = rows.map(mapMemoryRow);
 

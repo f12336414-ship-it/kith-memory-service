@@ -180,7 +180,7 @@ export class MemoryQueryEngine {
     let summary = synthesizeLocalReflection(recalled.items, recalled.recentUnextractedEvents, maxChars);
     let degraded = recalled.degraded;
     const remaining = deadline - Date.now();
-    if (sidecar && !sidecarFailed && budgetMs > 0 && recalled.engineStatus !== 'quarantined' && recalled.engineStatus !== 'offline' && allowedIds.size > 0 && remaining > 0) {
+    if (sidecar && !auth.allowedSensitivities?.length && !sidecarFailed && budgetMs > 0 && recalled.engineStatus !== 'quarantined' && recalled.engineStatus !== 'offline' && allowedIds.size > 0 && remaining > 0) {
       const r = await runSidecarWithBudget((o) => sidecar.reflect(auth.ownerId, req.query, maxChars, o), remaining, telemetry);
       sidecarStatus = r.status;
       sidecarLatencyMs = (sidecarLatencyMs ?? 0) + r.latencyMs;

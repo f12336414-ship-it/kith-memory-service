@@ -15,7 +15,7 @@ import {
   splitExclusionClause,
   textMentionsAlias,
 } from './directives.js';
-import type { AuthContext, ConstraintActionCategory, ConstraintEnforcement, ConstraintRecord, EntityKind } from './types.js';
+import type { AuthContext, ConstraintActionCategory, ConstraintEnforcement, ConstraintRecord, EntityKind, Sensitivity } from './types.js';
 
 interface MemoryCoreStore {
   readonly db: DatabaseSync;
@@ -233,23 +233,22 @@ export function listApplicableActiveConstraints(
   if (auth.restrictedNoPrivate) return [];
   const callerWork = auth.role === 'work-scoped-reader' ? auth.workId : workHint;
   const isScoped = auth.role === 'work-scoped-reader' || Boolean(workHint);
-  let rows: Array<Record<string, unknown>>;
-  if (isScoped) {
-    if (callerWork && callerWork !== 'global') {
-      rows = store.db.prepare(
-        `SELECT * FROM constraints WHERE owner_id = ? AND status = 'active' AND applies_to IN ('global', ?) ORDER BY seq DESC`
-      ).all(ownerId, callerWork) as Array<Record<string, unknown>>;
-    } else {
-      rows = store.db.prepare(
-        `SELECT * FROM constraints WHERE owner_id = ? AND status = 'active' AND applies_to = 'global' ORDER BY seq DESC`
-      ).all(ownerId) as Array<Record<string, unknown>>;
-    }
-  } else {
-    rows = store.db.prepare(
-      `SELECT * FROM constraints WHERE owner_id = ? AND status = 'active' ORDER BY seq DESC`
-    ).all(ownerId) as Array<Record<string, unknown>>;
-  }
-  const filtered = rows.map(mapConstraintRow).filter((c) => {
+  const scopeClause = isScoped
+    ? (callerWork && callerWork !== 'global' ? `AND c.applies_to IN ('global', ?)` : `AND c.applies_to = 'global'`)
+    : '';
+  const params = isScoped && callerWork && callerWork !== 'global' ? [ownerId, callerWork] : [ownerId];
+  const rows = store.db.prepare(
+    `SELECT c.*, e.sensitivity AS source_sensitivity FROM constraints c
+     LEFT JOIN events e ON e.owner_id = c.owner_id AND e.event_id = c.source_event_id
+     WHERE c.owner_id = ? AND c.status = 'active' ${scopeClause} ORDER BY c.seq DESC`
+  ).all(...params) as Array<Record<string, unknown>>;
+  const allowed = auth.allowedSensitivities;
+  const allowedRows = rows.filter((r) => {
+    const s = (typeof r.source_sensitivity === 'string' ? r.source_sensitivity : null) as Sensitivity | null;
+    if (allowed?.length && !allowed.includes(s ?? 'private')) return false;
+    return !(auth.role === 'work-scoped-reader' && s === 'sensitive');
+  });
+  const filtered = allowedRows.map(mapConstraintRow).filter((c) => {
     if (c.appliesTo === 'global' && callerWork && c.excludedScopes.includes(callerWork)) return false;
     if (auth.role === 'work-scoped-reader') {
       return c.appliesTo === 'global' || Boolean(auth.workId && c.appliesTo === auth.workId);

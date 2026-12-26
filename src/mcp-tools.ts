@@ -3,10 +3,11 @@ import {
   parseRecordEventsInput, reqEnum, reqInt, reqString, reqStringArray,
 } from './mcp-params.js';
 import { clampSidecarBudgetMs, DEFAULT_RECALL_SIDECAR_BUDGET_MS, runSidecarWithBudget } from './query-helpers.js';
+import { canReadEventRecord, canReadMemoryRecord } from './query-access.js';
 import type { MemoryQueryEngine } from './query.js';
 import type { SidecarCallStatus, SidecarEngineAdapter, SidecarTelemetryTracker } from './sidecar.js';
 import type { MemoryCoreStore } from './store.js';
-import type { AuthContext, ForgetResult, SidecarCandidate } from './types.js';
+import { type AuthContext, type ForgetResult, MemoryError, type SidecarCandidate } from './types.js';
 
 export { McpParamError };
 
@@ -31,6 +32,7 @@ const SINGLE_EVENT_PROPS = {
   sensitivity: { type: 'string', enum: ['public', 'work', 'private', 'sensitive'] },
   metadata: { type: 'object' },
   extensions: { type: 'object' },
+  critical_extensions: { type: 'object' },
 };
 
 export function buildMcpTools(opts: {
@@ -192,15 +194,31 @@ export function buildMcpTools(opts: {
           source_event_ids: { type: 'array', items: { type: 'string' } },
         },
       },
-      run: (args, auth) => store.correctMemory(auth.ownerId, {
-        memoryId: reqString(args, 'memory_id'),
-        expectedRevision: reqInt(args, 'expected_revision'),
-        value: reqString(args, 'value'),
-        basis: optEnum(args, 'basis', ['user_explicit', 'verified_receipt', 'model_inferred'] as const) ?? 'user_explicit',
-        effectiveFrom: optString(args, 'effective_from') ?? new Date().toISOString(),
-        retroactive: optBool(args, 'retroactive') === true,
-        sourceEventIds: reqStringArray(args, 'source_event_ids'),
-      }),
+      run: (args, auth) => {
+        const memoryId = reqString(args, 'memory_id');
+        const sourceEventIds = reqStringArray(args, 'source_event_ids');
+        const current = store.getMemoryById(auth.ownerId, memoryId);
+        if (current && !canReadMemoryRecord(auth, current)) {
+          throw new MemoryError('FORBIDDEN', 'Access denied', 403);
+        }
+        if (auth.allowedSensitivities?.length) {
+          for (const evId of sourceEventIds) {
+            const ev = store.getEventById(auth.ownerId, evId);
+            if (ev && !canReadEventRecord(auth, ev)) {
+              throw new MemoryError('FORBIDDEN', 'Access denied', 403);
+            }
+          }
+        }
+        return store.correctMemory(auth.ownerId, {
+          memoryId,
+          expectedRevision: reqInt(args, 'expected_revision'),
+          value: reqString(args, 'value'),
+          basis: optEnum(args, 'basis', ['user_explicit', 'verified_receipt', 'model_inferred'] as const) ?? 'user_explicit',
+          effectiveFrom: optString(args, 'effective_from') ?? new Date().toISOString(),
+          retroactive: optBool(args, 'retroactive') === true,
+          sourceEventIds,
+        });
+      },
     },
     {
       name: 'memory_forget',

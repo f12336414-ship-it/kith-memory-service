@@ -8,7 +8,15 @@ import type { MemoryQueryEngine } from './query.js';
 import { type CognitionHealthStatus, handleAuxiliaryRoute, readJsonBody, sendJson } from './server-routes.js';
 import { type SidecarEngineAdapter, SidecarTelemetryTracker } from './sidecar.js';
 import type { MemoryCoreStore } from './store.js';
-import { type ArtifactInput, type AuthContext, type EventInput, type ForgetResult, MemoryError } from './types.js';
+import {
+  type ArtifactInput,
+  assertSupportedCriticalExtensions,
+  assertValidSensitivity,
+  type AuthContext,
+  type EventInput,
+  type ForgetResult,
+  MemoryError,
+} from './types.js';
 
 const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$/i;
 const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$/i;
@@ -27,13 +35,21 @@ function parseIntParam(raw: string | null, fallback: number, name: string, min =
   return val;
 }
 
-function validateSyncEvent(ev: unknown, idx: number): EventInput {
+function validateSyncEvent(ev: unknown, idx: number, strictHarness: boolean): EventInput {
   if (!ev || typeof ev !== 'object' || Array.isArray(ev)) throw new MemoryError('INVALID_EVENT', `events[${idx}] must be an object`, 400);
   const r = ev as Record<string, unknown>;
   for (const f of ['sourceEventId', 'kind', 'actor', 'occurredAt'] as const) {
     if (typeof r[f] !== 'string' || r[f].length === 0) throw new MemoryError('INVALID_EVENT', `events[${idx}].${f} must be a non-empty string`, 400);
   }
   if (typeof r.body !== 'string') throw new MemoryError('INVALID_EVENT', `events[${idx}].body must be a string`, 400);
+  if (strictHarness) {
+    if (r.body.trim().length === 0) throw new MemoryError('INVALID_EVENT', `events[${idx}].body must not be whitespace-only`, 400);
+    if (Number.isNaN(Date.parse(r.occurredAt as string))) {
+      throw new MemoryError('INVALID_EVENT', `events[${idx}].occurredAt must be a valid ISO timestamp`, 400);
+    }
+  }
+  assertValidSensitivity(r.sensitivity as string | undefined);
+  assertSupportedCriticalExtensions(r.criticalExtensions as Record<string, unknown> | undefined);
   return ev as EventInput;
 }
 
@@ -142,17 +158,22 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
         }
         const body = await readJsonBody(req);
         const requestedSourceId = typeof body.sourceId === 'string' && body.sourceId.length > 0 ? body.sourceId : undefined;
-        const sourceId = auth.role === 'harness-client' && auth.sourceId
-          ? auth.sourceId
-          : (requestedSourceId ?? auth.sourceId ?? 'default');
+        const sourceId = auth.role === 'admin'
+          ? (requestedSourceId ?? auth.sourceId ?? 'default')
+          : (auth.sourceId ?? (auth.role === 'harness-client' ? 'mcp_client' : (requestedSourceId ?? 'default')));
         if (body.artifacts !== undefined && !Array.isArray(body.artifacts)) throw new MemoryError('INVALID_PARAM', 'Parameter "artifacts" must be an array', 400);
         if (body.events !== undefined && !Array.isArray(body.events)) throw new MemoryError('INVALID_PARAM', 'Parameter "events" must be an array', 400);
+        const rawEvents = (body.events ?? []) as unknown[];
+        const strictHarness = auth.role === 'harness-client';
+        if (strictHarness && rawEvents.length > 200) {
+          throw new MemoryError('INVALID_PARAM', 'harness-client batch size must not exceed 200 events', 400);
+        }
         const artifacts = ((body.artifacts ?? []) as unknown[]).map((a, idx) => {
           if (!a || typeof a !== 'object' || Array.isArray(a)) throw new MemoryError('INVALID_ARTIFACT', `artifacts[${idx}] must be an object`, 400);
           return a as ArtifactInput;
         });
+        const events = rawEvents.map((ev, idx) => validateSyncEvent(ev, idx, strictHarness));
         const registeredArtifacts = artifacts.map((a) => store.registerArtifact(auth.ownerId, a));
-        const events = ((body.events ?? []) as unknown[]).map((ev, idx) => validateSyncEvent(ev, idx));
         const results = store.appendEvents(auth.ownerId, sourceId, events);
         sendJson(res, 200, { ok: true, committedSeq: store.currentSeq(auth.ownerId), artifacts: registeredArtifacts, results });
         return;

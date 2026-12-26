@@ -3,6 +3,7 @@ import { exportArchive, verifyArchive } from './archive.js';
 import type { IdentityInput, IdentityKind, IdentityStatus } from './identities.js';
 import type { CognitionMode } from './cognition-types.js';
 import type { MemoryJobWorker } from './job-worker.js';
+import { canReadMemoryRecord } from './query-access.js';
 import type { SidecarEngineAdapter, SidecarTelemetryTracker } from './sidecar.js';
 import type { MemoryCoreStore } from './store.js';
 import { type AuthContext, MemoryError, type Sensitivity } from './types.js';
@@ -106,7 +107,18 @@ export async function handleAuxiliaryRoute(
     const status = url.searchParams.get('status')?.trim() as IdentityStatus | undefined;
     const queryText = (url.searchParams.get('query') ?? url.searchParams.get('q'))?.trim() || undefined;
     const limitRaw = url.searchParams.get('limit');
-    const limit = limitRaw !== null && Number.isFinite(Number(limitRaw)) ? Number(limitRaw) : undefined;
+    let limit: number | undefined;
+    if (limitRaw !== null) {
+      const trimmed = limitRaw.trim();
+      if (!/^[1-9]\d*$/.test(trimmed)) {
+        throw new MemoryError('INVALID_PARAM', 'Parameter "limit" must be a positive integer', 400);
+      }
+      const parsed = Number(trimmed);
+      if (!Number.isSafeInteger(parsed) || parsed < 1) {
+        throw new MemoryError('INVALID_PARAM', 'Parameter "limit" out of range', 400);
+      }
+      limit = parsed;
+    }
     const identities = store.listIdentities(auth.ownerId, { kind: kind || undefined, status: status || undefined, query: queryText, limit });
     sendJson(res, 200, { ok: true, identities });
     return true;
@@ -164,7 +176,23 @@ export async function handleAuxiliaryRoute(
       throw new MemoryError('DIGESTS_DISABLED', 'Digests handler not configured', 400);
     }
     const category = url.searchParams.get('category')?.trim() || undefined;
-    const digests = await onListDigests(auth.ownerId, category);
+    const rawDigests = await onListDigests(auth.ownerId, category);
+    let digests = rawDigests;
+    if (auth.allowedSensitivities?.length && Array.isArray(rawDigests)) {
+      digests = rawDigests.filter((d) => {
+        if (!d || typeof d !== 'object') return false;
+        const rec = d as Record<string, unknown>;
+        const ids = Array.isArray(rec.memoryIds)
+          ? rec.memoryIds
+          : (Array.isArray(rec.sourceMemoryIds) ? rec.sourceMemoryIds : null);
+        if (!ids) return false;
+        return ids.every((id) => {
+          if (typeof id !== 'string') return false;
+          const mem = store.getMemoryById(auth.ownerId, id);
+          return Boolean(mem && canReadMemoryRecord(auth, mem));
+        });
+      });
+    }
     sendJson(res, 200, { ok: true, digests });
     return true;
   }

@@ -82,7 +82,7 @@ const MAX_RECORD_BATCH = 50;
 
 function parseOneEvent(raw: Record<string, unknown>, auth: AuthContext, label: string): EventInput {
   const body = optString(raw, 'body');
-  if (typeof body !== 'string' || body.length === 0) {
+  if (typeof body !== 'string' || body.trim().length === 0) {
     throw new McpParamError(`${label}.body must be a non-empty string`);
   }
   const actor = optString(raw, 'actor') ?? 'user';
@@ -90,6 +90,9 @@ function parseOneEvent(raw: Record<string, unknown>, auth: AuthContext, label: s
   const kind = optString(raw, 'kind') ?? defaultKind;
   const sourceEventId = optString(raw, 'source_event_id') ?? `mcp:${randomUUID()}`;
   const occurredAt = optString(raw, 'occurred_at') ?? new Date().toISOString();
+  if (Number.isNaN(Date.parse(occurredAt))) {
+    throw new McpParamError(`${label}.occurred_at must be a valid ISO timestamp`);
+  }
   const sensitivityRaw = optString(raw, 'sensitivity');
   let sensitivity: EventInput['sensitivity'];
   try {
