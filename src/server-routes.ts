@@ -3,7 +3,7 @@ import { exportArchive, verifyArchive } from './archive.js';
 import type { IdentityInput, IdentityKind, IdentityStatus } from './identities.js';
 import type { CognitionMode } from './cognition-types.js';
 import type { MemoryJobWorker } from './job-worker.js';
-import { canReadMemoryRecord, canReadWork } from './query-access.js';
+import { canReadMemoryRecord, canReadWork, getEffectiveSensitivities } from './query-access.js';
 import { normalizeSensitivity } from './sensitivity.js';
 import type { SidecarEngineAdapter, SidecarTelemetryTracker } from './sidecar.js';
 import type { MemoryCoreStore } from './store.js';
@@ -177,6 +177,10 @@ export async function handleAuxiliaryRoute(
     if (!onListDigests) {
       throw new MemoryError('DIGESTS_DISABLED', 'Digests handler not configured', 400);
     }
+    if (getEffectiveSensitivities(auth).length === 0) {
+      sendJson(res, 200, { ok: true, digests: [] });
+      return true;
+    }
     const category = url.searchParams.get('category')?.trim() || undefined;
     const rawDigests = await onListDigests(auth.ownerId, category);
     let digests = rawDigests;
@@ -194,7 +198,7 @@ export async function handleAuxiliaryRoute(
         const ids = Array.isArray(rec.memoryIds)
           ? rec.memoryIds
           : (Array.isArray(rec.sourceMemoryIds) ? rec.sourceMemoryIds : null);
-        if (!ids) return !auth.allowedSensitivities?.length && !hasSensitive;
+        if (!ids) return auth.allowedSensitivities === undefined && !hasSensitive;
         return ids.every((id) => {
           if (typeof id !== 'string') return false;
           const mem = store.getMemoryById(auth.ownerId, id);

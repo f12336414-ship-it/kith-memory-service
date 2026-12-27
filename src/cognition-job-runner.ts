@@ -10,8 +10,8 @@ import type { MemoryCoreStore } from './store.js';
 
 const VALID_COGNITION_KINDS = new Set<MemoryCandidateKind>(['fact', 'preference', 'decision', 'viewpoint', 'goal']);
 
-export function isEligibleForCognition(ev: { deletedAt: string | null; body: string | null; kind: string; metadata: Record<string, unknown> | null }): boolean {
-  if (ev.deletedAt || !ev.body?.trim() || ev.kind.startsWith('playbook_')) return false;
+export function isEligibleForCognition(ev: { deletedAt: string | null; body: string | null; kind: string; actor: string; metadata: Record<string, unknown> | null }): boolean {
+  if (ev.deletedAt || !ev.body?.trim() || ev.kind.startsWith('playbook_') || ev.kind === 'assistant_note' || ev.actor !== 'user') return false;
   if (ev.kind !== 'user_message' && ev.kind !== 'chat.user' && ev.kind !== 'decision' && ev.kind !== 'constraint') return false;
   return !(Array.isArray(ev.metadata?.extractedMemories) && ev.metadata.extractedMemories.length > 0);
 }

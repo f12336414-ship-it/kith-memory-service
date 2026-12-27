@@ -12,6 +12,7 @@ import {
   listIdentities, mergeIdentity, resolveCanonicalIdentityId, splitIdentity, upsertIdentity,
 } from './identities.js';
 import { initDatabase } from './schema.js';
+import { canEventMaterializeConstraint } from './provenance-policy.js';
 import { sha256Hex, stableStringify, tokenizeForFts } from './tokenizer.js';
 import { correctMemoryInTx, createMemoryInTx, forgetSourceInTx, withdrawMemoryInTx } from './store-mutations.js';
 import { EVENT_CONTEXT_COLS, mapArtifactRow, mapChangeRow, mapEventRow, mapMemoryRow } from './row-mappers.js';
@@ -23,7 +24,7 @@ import {
 } from './types.js';
 
 export { eventKeyHash };
-export interface AppendEventsOptions { pendingTtlMs?: number; ingestMode?: IngestMode; materializeConstraints?: boolean; }
+export interface AppendEventsOptions { pendingTtlMs?: number; ingestMode?: IngestMode; materializeConstraints?: boolean; trustedSyncWriter?: boolean; }
 
 export class MemoryCoreStore {
   readonly db: DatabaseSync;
@@ -133,6 +134,7 @@ export class MemoryCoreStore {
     const pendingTtlMs = typeof ttlOrOpts === 'number' ? ttlOrOpts : (ttlOrOpts.pendingTtlMs ?? 7 * 86_400_000);
     const batchMode: IngestMode = typeof ttlOrOpts === 'number' ? 'live' : (ttlOrOpts.ingestMode ?? 'live');
     const allowConstraints = typeof ttlOrOpts === 'number' ? true : (ttlOrOpts.materializeConstraints !== false);
+    const trustedSync = typeof ttlOrOpts === 'number' ? true : (ttlOrOpts.trustedSyncWriter !== false);
     const normalizedSens = items.map((item) => {
       assertSupportedCriticalExtensions(item.criticalExtensions);
       return assertValidSensitivity(item.sensitivity);
@@ -188,7 +190,7 @@ export class MemoryCoreStore {
         const eventId = `evt_${randomUUID()}`;
         const seq = this.nextSeq(ownerId);
         const effMode: IngestMode = item.ingestMode ?? batchMode;
-        const canDirect = allowConstraints && effMode !== 'backfill' && item.kind !== 'assistant_note' && item.actor === 'user';
+        const canDirect = canEventMaterializeConstraint(item, { allowConstraints, ingestMode: effMode, trustedSyncWriter: trustedSync });
         const isDir = canDirect && isDirectiveEvent(item.kind, item.body) ? 1 : 0;
         const sensitivity = normalizedSens[i] ?? 'private';
         const extJson = item.extensions ? JSON.stringify(item.extensions) : null;
@@ -209,7 +211,7 @@ export class MemoryCoreStore {
         bindEventArtifactDigestsInTx(this, ownerId, eventId, item.artifactDigests, now);
         this.attachRelationsInTx(ownerId, eventId, item.relations ?? [], now, expiresAt);
         this.resolvePendingForEventInTx(ownerId, sourceId, item.sourceEventId, eventId, now);
-        if (isDir === 1) materializeConstraintsInTx(this, ownerId, eventId, ctx?.workId, item.kind, item.body, seq, item.occurredAt, now, { actor: item.actor, ingestMode: effMode });
+        if (isDir === 1) materializeConstraintsInTx(this, ownerId, eventId, ctx?.workId, item.kind, item.body, seq, item.occurredAt, now, { actor: item.actor, ingestMode: effMode, captureRole: ctx?.captureRole, taskId: ctx?.taskId, trustedSyncWriter: trustedSync });
         this.recordChange(ownerId, seq, 'event', eventId, 'event_added', null, null, now);
         this.enqueueJob(ownerId, 'event', eventId, null, 'index_event', now);
         results.push({ sourceEventId: item.sourceEventId, status: 'inserted', eventId, seq });

@@ -1,5 +1,6 @@
 import type http from 'node:http';
 import { isToolAllowedForAuth, McpParamError, type McpToolDef } from './mcp-tools.js';
+import { assertRevisionAuthority } from './provenance-policy.js';
 import { readJsonBody, sendJson } from './server-routes.js';
 import type { AuthContext } from './types.js';
 
@@ -43,6 +44,9 @@ export async function handleMcpRequest(
     ) {
       sendJson(res, 200, { jsonrpc: '2.0', id, error: { code: -32602, message: 'Tool arguments must be an object' } });
       return;
+    }
+    if (toolName === 'memory_correct') {
+      assertRevisionAuthority(auth);
     }
     const tool = mcpTools.find((t) => t.name === toolName);
     if (!tool || !isToolAllowedForAuth(tool, auth)) {

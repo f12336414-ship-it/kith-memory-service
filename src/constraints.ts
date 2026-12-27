@@ -5,6 +5,7 @@ import {
   isDirectiveEvent, isGlobalScopeStatement, isPermissiveStatement, isRestrictiveDirective,
   PLATFORM_ALIASES, resolveDirectivePolarity, scopesCompatible, splitExclusionClause, textMentionsAlias,
 } from './directives.js';
+import { canEventMaterializeConstraint } from './provenance-policy.js';
 import { effectiveAllowedSensitivities, normalizeSensitivity } from './sensitivity.js';
 import type {
   AuthContext, ConstraintActionCategory, ConstraintEnforcement, ConstraintRecord, EntityKind, IngestMode,
@@ -167,14 +168,18 @@ export function resolveTargetScopesForDirective(
   return resolveDirectiveTargets(db, ownerId, originWorkId, body).targets;
 }
 
-export interface MaterializeConstraintOpts { actor?: string; ingestMode?: IngestMode; }
+export interface MaterializeConstraintOpts {
+  actor?: string; ingestMode?: IngestMode; captureRole?: string; taskId?: string; trustedSyncWriter?: boolean;
+}
 
 export function materializeConstraintsInTx(
   store: MemoryCoreStore, ownerId: string, eventId: string, workId: string | undefined | null,
   kind: string, body: string, seq: number, occurredAt: string, nowIso: string, opts?: MaterializeConstraintOpts
 ): void {
-  if (opts?.ingestMode === 'backfill' || kind === 'assistant_note') return;
-  if (opts?.actor !== undefined && opts.actor !== 'user') return;
+  if (!canEventMaterializeConstraint(
+    { actor: opts?.actor ?? 'user', kind, context: { workId: workId ?? undefined, captureRole: opts?.captureRole, taskId: opts?.taskId } },
+    { allowConstraints: true, ingestMode: opts?.ingestMode ?? 'live', trustedSyncWriter: opts?.trustedSyncWriter !== false }
+  )) return;
   if (!isDirectiveEvent(kind, body)) return;
   const polarity = resolveDirectivePolarity(body);
   if (!polarity) return;

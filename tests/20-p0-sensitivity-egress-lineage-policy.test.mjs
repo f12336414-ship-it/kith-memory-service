@@ -622,8 +622,13 @@ test('P0.4: decouple memory writes from execution policy (MCP assistant_note, ba
     assert.equal(noteEv.kind, 'assistant_note');
     assert.equal(listApplicableActiveConstraints(daemon.store, owner, syncAuth).length, 0);
 
-    // Even if MCP caller self-reports actor='user' & kind='chat.user', generic MCP write never mints execution constraints
-    recordTool.run({ body: '严禁在 CSDN 发布', actor: 'user', kind: 'chat.user', work_id: 'main' }, harnessAuth);
+    // Non-capture-owner MCP caller self-reporting actor='user' & kind='chat.user' is rejected (CAPTURE_AUTHORITY_REQUIRED),
+    // and even sync-writer MCP write never mints execution constraints.
+    assert.throws(
+      () => recordTool.run({ body: '严禁在 CSDN 发布', actor: 'user', kind: 'chat.user', work_id: 'main' }, harnessAuth),
+      (err) => err?.code === 'CAPTURE_AUTHORITY_REQUIRED' && err?.statusCode === 403
+    );
+    recordTool.run({ body: '严禁在 CSDN 发布', actor: 'user', kind: 'chat.user', work_id: 'main' }, syncAuth);
     assert.equal(listApplicableActiveConstraints(daemon.store, owner, syncAuth).length, 0);
 
     // 2. Live directive at 2026-12-20 creates active require_approval constraint

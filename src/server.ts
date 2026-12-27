@@ -8,6 +8,7 @@ import { GRANT_TOKEN_PREFIX } from './delegation-types.js';
 import type { MemoryJobWorker } from './job-worker.js';
 import { handleMcpRequest } from './mcp-handler.js';
 import { buildMcpTools } from './mcp-tools.js';
+import { assertSyncEventsCaptureAuthority } from './provenance-policy.js';
 import type { MemoryQueryEngine } from './query.js';
 import { type CognitionHealthStatus, handleAuxiliaryRoute, readJsonBody, sendJson } from './server-routes.js';
 import { parseIngestMode, parseIntParam, validateSyncEvent } from './server-sync.js';
@@ -143,11 +144,10 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
 
       if (method === 'POST' && p === '/v1/sync/events') {
         if (auth.grant) {
-          if (!auth.grant.canWrite || !auth.grant.allowedTools.includes('memory_record_event')) {
-            throw new MemoryError('FORBIDDEN', 'Grant does not allow event writes', 403);
-          }
-        } else if (auth.role !== 'sync-writer' && auth.role !== 'harness-client' && auth.role !== 'admin') {
-          throw new MemoryError('FORBIDDEN', 'sync-writer or harness-client required', 403);
+          throw new MemoryError('SYNC_WRITER_REQUIRED', 'MemoryGrant tokens cannot write to /v1/sync/events', 403);
+        }
+        if (auth.role !== 'sync-writer' && auth.role !== 'harness-client' && auth.role !== 'admin') {
+          throw new MemoryError('SYNC_WRITER_REQUIRED', 'sync-writer or admin required for /v1/sync/events', 403);
         }
         const body = await readJsonBody(req);
         const dsInfo = store.getDatasetInfo();
@@ -162,17 +162,19 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
           sendJson(res, 409, { error: 'EPOCH_MISMATCH', code: 'EPOCH_MISMATCH', ...dsInfo, committedSeq: store.currentSeq(auth.ownerId) });
           return;
         }
-        const ingestMode = parseIngestMode(body.ingest_mode ?? body.ingestMode, 'ingest_mode') ?? 'live';
+        const rawIngestMode = parseIngestMode(body.ingest_mode ?? body.ingestMode, 'ingest_mode');
+        if (auth.role === 'harness-client' && rawIngestMode !== 'backfill') {
+          throw new MemoryError('SYNC_WRITER_REQUIRED', 'harness-client may only use /v1/sync/events with ingest_mode="backfill"', 403);
+        }
+        const ingestMode = rawIngestMode ?? 'live';
         const requestedSourceId = typeof body.sourceId === 'string' && body.sourceId.length > 0 ? body.sourceId : undefined;
-        const sourceId = auth.grant
-          ? (auth.sourceId ?? auth.grant.principalId)
-          : (auth.role === 'admin'
-            ? (requestedSourceId ?? auth.sourceId ?? 'default')
-            : (auth.sourceId ?? (auth.role === 'harness-client' ? 'mcp_client' : (requestedSourceId ?? 'default'))));
+        const sourceId = auth.role === 'admin'
+          ? (requestedSourceId ?? auth.sourceId ?? 'default')
+          : (auth.sourceId ?? (auth.role === 'harness-client' ? 'mcp_client' : (requestedSourceId ?? 'default')));
         if (body.artifacts !== undefined && !Array.isArray(body.artifacts)) throw new MemoryError('INVALID_PARAM', 'Parameter "artifacts" must be an array', 400);
         if (body.events !== undefined && !Array.isArray(body.events)) throw new MemoryError('INVALID_PARAM', 'Parameter "events" must be an array', 400);
         const rawEvents = (body.events ?? []) as unknown[];
-        if ((auth.role === 'harness-client' || Boolean(auth.grant)) && rawEvents.length > 200) {
+        if (auth.role === 'harness-client' && rawEvents.length > 200) {
           throw new MemoryError('INVALID_PARAM', 'harness-client batch size must not exceed 200 events', 400);
         }
         const artifacts = ((body.artifacts ?? []) as unknown[]).map((a, idx) => {
@@ -180,8 +182,17 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
           return a as ArtifactInput;
         });
         const events = rawEvents.map((ev, idx) => validateSyncEvent(ev, idx, auth));
+        if (auth.role === 'harness-client' && events.some((ev) => ev.ingestMode === 'live')) {
+          throw new MemoryError('SYNC_WRITER_REQUIRED', 'harness-client cannot submit live events to /v1/sync/events', 403);
+        }
+        assertSyncEventsCaptureAuthority(store.db, auth, sourceId, events);
         const registeredArtifacts = artifacts.map((a) => store.registerArtifact(auth.ownerId, a));
-        const results = store.appendEvents(auth.ownerId, sourceId, events, { ingestMode });
+        const trustedSyncWriter = auth.role === 'sync-writer' || auth.role === 'admin';
+        const results = store.appendEvents(auth.ownerId, sourceId, events, {
+          ingestMode,
+          materializeConstraints: trustedSyncWriter && ingestMode !== 'backfill',
+          trustedSyncWriter,
+        });
         sendJson(res, 200, { ok: true, ...store.getDatasetInfo(), committedSeq: store.currentSeq(auth.ownerId), artifacts: registeredArtifacts, results });
         return;
       }
@@ -215,7 +226,7 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
         const constraints = listApplicableActiveConstraints(
           store, auth.ownerId, auth, workHint, limit !== undefined ? { limit } : undefined
         );
-        sendJson(res, 200, { ...store.getDatasetInfo(), committedSeq, constraints });
+        sendJson(res, 200, { ...store.getDatasetInfo(), committedSeq, authority: 'recall_metadata_only', constraints });
         return;
       }
 

@@ -437,6 +437,7 @@ test('P1.3: MCP gating, anti-spoofing lineage stamping, cascading revocation, ex
     assert.equal(piEv.context.captureRole, 'primary_capture');
     assert.equal(piEv.context.invocationId, g1.invocationId);
 
+    // /v1/sync/events with delegated MemoryGrant MUST be rejected with 403 SYNC_WRITER_REQUIRED
     const syncGrant = await reqJson(daemon.url, 'POST', '/v1/sync/events', g4.token, {
       events: [{
         sourceEventId: 'codex:sync:1', kind: 'assistant_note', actor: 'assistant', body: 'Codex sync note',
@@ -444,12 +445,8 @@ test('P1.3: MCP gating, anti-spoofing lineage stamping, cascading revocation, ex
         context: { rootSessionId: 'spoof', contextId: 'spoof', invocationId: 'spoof', captureRole: 'spoof' },
       }],
     });
-    assert.equal(syncGrant.status, 200);
-    const codexSyncEv = daemon.store.getEventById(owner, syncGrant.body.results[0].eventId);
-    assert.equal(codexSyncEv.context.rootSessionId, g4.rootSessionId);
-    assert.equal(codexSyncEv.context.contextId, g4.contextId);
-    assert.equal(codexSyncEv.context.invocationId, g4.invocationId);
-    assert.equal(codexSyncEv.context.captureRole, 'delegated');
+    assert.equal(syncGrant.status, 403);
+    assert.equal(syncGrant.body.code, 'SYNC_WRITER_REQUIRED');
 
     // 3. Cascading revocation: revoking inv=2 (g2) IMMEDIATELY rejects g2, g3, g4 with HTTP 401 GRANT_REVOKED
     // Unauthorized child cannot revoke ancestor

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ExtractedMemoryCandidate } from './cognition-types.js';
+import { isNonUserOrNoteEvent, isTrustedReceiptEvent } from './provenance-policy.js';
 import { deriveClaimAccess, normalizeCompartment, reconcileClaimAccess } from './sensitivity.js';
 import type { MemoryCoreStore } from './store.js';
 import type { EventRecord, MemoryBasis } from './types.js';
@@ -7,6 +8,8 @@ import type { EventRecord, MemoryBasis } from './types.js';
 export function parseMetadataCandidates(ev: EventRecord): ExtractedMemoryCandidate[] {
   const raw = ev.metadata?.extractedMemories;
   if (!Array.isArray(raw)) return [];
+  const nonUserOrNote = isNonUserOrNoteEvent(ev);
+  const trustedReceiptEv = isTrustedReceiptEvent(ev);
   const out: ExtractedMemoryCandidate[] = [];
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
@@ -17,7 +20,27 @@ export function parseMetadataCandidates(ev: EventRecord): ExtractedMemoryCandida
     const appliesTo = typeof r.appliesTo === 'string' && r.appliesTo.trim()
       ? r.appliesTo.trim()
       : (ev.context?.workId && ev.context.workId !== 'main' ? ev.context.workId : 'global');
-    const basis: MemoryBasis = r.basis === 'verified_receipt' || r.basis === 'model_inferred' ? r.basis : 'user_explicit';
+    let basis: MemoryBasis;
+    let proposalStatus: ExtractedMemoryCandidate['proposalStatus'];
+    let proposalReason: string | undefined;
+    let trustedReceipt = false;
+    if (nonUserOrNote) {
+      if (trustedReceiptEv && r.basis === 'verified_receipt') {
+        basis = 'verified_receipt';
+        trustedReceipt = true;
+      } else {
+        basis = 'model_inferred';
+        proposalStatus = 'shadow';
+        proposalReason = 'assistant_note_proposal_only';
+      }
+    } else if (r.basis === 'verified_receipt') {
+      basis = trustedReceiptEv ? 'verified_receipt' : 'model_inferred';
+      trustedReceipt = trustedReceiptEv;
+    } else if (r.basis === 'model_inferred') {
+      basis = 'model_inferred';
+    } else {
+      basis = 'user_explicit';
+    }
     out.push({
       kind: kind as ExtractedMemoryCandidate['kind'],
       subjectKey: r.subjectKey.trim(),
@@ -27,8 +50,9 @@ export function parseMetadataCandidates(ev: EventRecord): ExtractedMemoryCandida
       basis,
       generatorVersion: typeof r.generatorVersion === 'string' ? r.generatorVersion : 'metadata-v1',
       validFrom: typeof r.validFrom === 'string' ? r.validFrom : ev.occurredAt,
-      ...(r.operation === 'withdraw' ? { operation: 'withdraw' } : {}),
-      ...(basis === 'verified_receipt' ? { trustedReceipt: true } : {}),
+      ...(!nonUserOrNote && r.operation === 'withdraw' ? { operation: 'withdraw' } : {}),
+      ...(trustedReceipt ? { trustedReceipt: true } : {}),
+      ...(proposalStatus ? { proposalStatus, proposalReason, metadata: { verificationStatus: 'shadow' } } : {}),
     });
   }
   return out;

@@ -187,7 +187,7 @@ export class HybridMemoryExtractor implements MemoryExtractorAdapter {
   async extract(event: EventRecord, ctx: MemoryExtractorContext): Promise<ExtractedMemoryCandidate[]> {
     const primaryCandidates = await this.primary.extract(event, ctx);
     if (!this.cognition || this.mode === 'rule_only') return primaryCandidates;
-    if (event.deletedAt || !event.body?.trim() || event.kind.startsWith('playbook_')) return primaryCandidates;
+    if (event.deletedAt || !event.body?.trim() || event.kind.startsWith('playbook_') || event.kind === 'assistant_note' || event.actor !== 'user') return primaryCandidates;
     if (event.kind !== 'user_message' && event.kind !== 'chat.user' && event.kind !== 'decision' && event.kind !== 'constraint') {
       return primaryCandidates;
     }

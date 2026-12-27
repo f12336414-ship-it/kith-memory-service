@@ -144,10 +144,13 @@ export class DelegationStore {
         ).run(captureOwnerId, ownerId, streamKey, principalId, rootSessionId, nowIso);
         captureOwner = { captureOwnerId, ownerId, streamKey, principalId, rootSessionId, createdAt: nowIso };
       }
+      const ctxMeta = captureOwner && callerAuth.sourceId
+        ? { ...(req.metadata ?? {}), captureSourceId: callerAuth.sourceId }
+        : req.metadata;
       this.store.db.prepare(
         `INSERT INTO memory_contexts (context_id, owner_id, root_session_id, parent_context_id, mode, compartment, capture_owner_id, created_by_principal, created_at, closed_at, metadata_json)
          VALUES (?, ?, ?, NULL, 'root', ?, ?, ?, ?, NULL, ?)`
-      ).run(contextId, ownerId, rootSessionId, policy.compartment, captureOwner?.captureOwnerId ?? null, principalId, nowIso, req.metadata ? JSON.stringify(req.metadata) : null);
+      ).run(contextId, ownerId, rootSessionId, policy.compartment, captureOwner?.captureOwnerId ?? null, principalId, nowIso, ctxMeta ? JSON.stringify(ctxMeta) : null);
       this.store.db.prepare(
         `INSERT INTO memory_invocations (invocation_id, owner_id, root_session_id, context_id, parent_invocation_id, mode, principal_id, agent_label, created_at, closed_at)
          VALUES (?, ?, ?, ?, NULL, 'root', ?, ?, ?, NULL)`

@@ -57,9 +57,19 @@ function selectAllowedSensitivities(
   ceiling: readonly Sensitivity[],
   defaults: readonly Sensitivity[]
 ): Sensitivity[] {
+  if (ceiling.length === 0) {
+    throw new MemoryError('GRANT_EMPTY_PERMISSION', 'Effective sensitivity intersection is empty', 403);
+  }
   if (requested === undefined) {
     const out = ceiling.filter((s) => defaults.includes(s));
-    return out.length > 0 ? out : [...ceiling];
+    const resolved = out.length > 0 ? out : [...ceiling];
+    if (resolved.length === 0) {
+      throw new MemoryError('GRANT_EMPTY_PERMISSION', 'Effective sensitivity intersection is empty', 403);
+    }
+    return resolved;
+  }
+  if (requested.length === 0) {
+    throw new MemoryError('GRANT_EMPTY_PERMISSION', 'Effective sensitivity intersection is empty', 403);
   }
   const normalized = normalizeSensitivitiesInput(requested);
   for (const s of normalized) {
@@ -214,7 +224,7 @@ export function resolveChildGrantPolicy(
   const allowedSensitivities = selectAllowedSensitivities(req.sensitivities, sensCeiling, sensCeiling);
 
   const parentTools = parent.allowedTools
-    .filter((t) => t !== 'memory_forget')
+    .filter((t) => t !== 'memory_forget' && t !== 'memory_correct')
     .filter((t) => canWrite || !WRITE_MCP_TOOLS.has(t))
     .filter((t) => role !== 'work-scoped-reader' || t !== 'memory_reflect');
   const allowedTools = selectAllowedTools(req.tools, parentTools);
@@ -236,6 +246,9 @@ export function assertPolicyWithinStaticCaller(callerAuth: AuthContext, policy: 
     throw new MemoryError('GRANT_ESCALATION_DENIED', 'supervisor-reader cannot delegate writable grants', 403);
   }
   const callerSens = effectiveAllowedSensitivities(callerAuth.role, callerAuth.allowedSensitivities);
+  if (callerSens.length === 0) {
+    throw new MemoryError('GRANT_EMPTY_PERMISSION', 'Effective sensitivity intersection is empty', 403);
+  }
   for (const s of policy.allowedSensitivities) {
     if (!callerSens.includes(s)) {
       throw new MemoryError('GRANT_ESCALATION_DENIED', `Sensitivity "${s}" exceeds caller ceiling`, 403);

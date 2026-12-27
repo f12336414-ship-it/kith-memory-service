@@ -184,10 +184,10 @@ export function canUseSidecarReflect(
   if (auth.restrictedNoPrivate || !isPrivilegedReader(auth)) return false;
   if (auth.grant && !auth.grant.allowedScopes.includes('*')) return false;
   const callerSens = getEffectiveSensitivities(auth);
+  if (callerSens.length === 0) return false;
   const sidecarSens = normalizeSensitivityList(sidecarEgressPolicy?.allowedSensitivities) ?? [...ALL_SENSITIVITIES];
   if (sidecarSens.every((s) => callerSens.includes(s))) return true;
-  if (auth.allowedSensitivities?.length) return false;
-  if (callerSens.length === 0) return false;
+  if (auth.allowedSensitivities !== undefined) return false;
   const ph = callerSens.map(() => '?').join(', ');
   const hasEv = store.db.prepare(
     `SELECT 1 FROM events WHERE owner_id = ? AND deleted_at IS NULL AND sensitivity NOT IN (${ph}) LIMIT 1`

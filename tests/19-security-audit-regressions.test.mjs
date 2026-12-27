@@ -258,6 +258,7 @@ test('P1 & P2 regressions: artifact linked-event sensitivity, sync/events lockin
       method: 'POST', headers: { Authorization: `Bearer ${hcUnboundTok}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         sourceId: 'codex_local',
+        ingest_mode: 'backfill',
         events: [{ sourceEventId: 'unb:1', kind: 'chat.user', actor: 'user', body: 'unbound test', occurredAt: '2026-12-26T09:03:00Z' }],
       }),
     });
@@ -281,6 +282,7 @@ test('P1 & P2 regressions: artifact linked-event sensitivity, sync/events lockin
     const atomRes = await fetch(`${daemon.url}/v1/sync/events`, {
       method: 'POST', headers: { Authorization: `Bearer ${hcLockedTok}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        ingest_mode: 'backfill',
         artifacts: [{ digest: atomDigest, bytes: atomBytes.byteLength, mediaType: 'text/plain', filename: 'atom.txt', category: 'deliverable' }],
         events: [{ sourceEventId: 'bad:1', kind: 'chat.user', actor: 'user', body: '   ', occurredAt: '2026-12-26T09:05:00Z' }],
       }),
@@ -291,7 +293,7 @@ test('P1 & P2 regressions: artifact linked-event sensitivity, sync/events lockin
     // P1 #2: invalid occurredAt & >200 batch for harness-client rejected.
     const badDateRes = await fetch(`${daemon.url}/v1/sync/events`, {
       method: 'POST', headers: { Authorization: `Bearer ${hcLockedTok}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ events: [{ sourceEventId: 'bd:1', kind: 'chat.user', actor: 'user', body: 'ok', occurredAt: 'not-a-date' }] }),
+      body: JSON.stringify({ ingest_mode: 'backfill', events: [{ sourceEventId: 'bd:1', kind: 'chat.user', actor: 'user', body: 'ok', occurredAt: 'not-a-date' }] }),
     });
     assert.equal(badDateRes.status, 400);
     const bigBatch = Array.from({ length: 201 }, (_, i) => ({
@@ -299,7 +301,7 @@ test('P1 & P2 regressions: artifact linked-event sensitivity, sync/events lockin
     }));
     const bigRes = await fetch(`${daemon.url}/v1/sync/events`, {
       method: 'POST', headers: { Authorization: `Bearer ${hcLockedTok}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ events: bigBatch }),
+      body: JSON.stringify({ ingest_mode: 'backfill', events: bigBatch }),
     });
     assert.equal(bigRes.status, 400);
 

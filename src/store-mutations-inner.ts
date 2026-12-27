@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { assertStoreCorrectionBasisAllowed } from './provenance-policy.js';
 import {
   type ClaimAccessSource,
   deriveClaimAccess,
@@ -144,6 +145,7 @@ export function createMemoryNoTx(store: MutationStorePort, ownerId: string, inpu
 export function correctMemoryNoTx(store: MutationStorePort, ownerId: string, input: MemoryCorrectionInput): MemoryRecord {
   assertSupportedCriticalExtensions(input.criticalExtensions);
   const explicitSens = assertValidSensitivity(input.sensitivity);
+  assertStoreCorrectionBasisAllowed(store.db, ownerId, input.basis, input.sourceEventIds);
   const latest = store.getMemoryById(ownerId, input.memoryId);
   if (!latest) throw new MemoryError('MEMORY_NOT_FOUND', `Memory not found: ${input.memoryId}`, 404);
   if (latest.revision !== input.expectedRevision) {

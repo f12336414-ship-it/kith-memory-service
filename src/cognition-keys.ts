@@ -233,13 +233,13 @@ export function resolveCognitionEgressPolicy(
   }
   const custom = normalizeSensitivityList(allowedSensitivities);
   if (isLocal) {
-    return custom && custom.length > 0
+    return custom !== undefined
       ? { trustZone: 'local', allowedSensitivities: custom, denyDeleted: true }
       : { ...DEFAULT_LOCAL_EGRESS_POLICY, allowedSensitivities: [...DEFAULT_LOCAL_EGRESS_POLICY.allowedSensitivities] };
   }
   return {
     trustZone: 'cloud',
-    allowedSensitivities: custom && custom.length > 0 ? custom : ['public'],
+    allowedSensitivities: custom !== undefined ? custom : ['public'],
     denyDeleted: true,
   };
 }

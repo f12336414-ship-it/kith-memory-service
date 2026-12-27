@@ -13,7 +13,7 @@ import {
 } from './delegation-types.js';
 import {
   normalizeCompartment,
-  normalizeSensitivity,
+  normalizeSensitivityList,
   parseSensitivityInput,
   type Sensitivity,
 } from './sensitivity.js';
@@ -90,7 +90,9 @@ export function isCompartmentScoped(scopes: readonly string[], compartment: stri
 
 export function defaultToolsForRole(role: Role, canWrite: boolean): string[] {
   const base = canWrite ? [...DELEGATABLE_MCP_TOOLS] : [...READ_ONLY_MCP_TOOLS];
-  return role === 'work-scoped-reader' ? base.filter((t) => t !== 'memory_reflect') : base;
+  return role === 'work-scoped-reader'
+    ? base.filter((t) => t !== 'memory_reflect' && t !== 'memory_correct')
+    : base;
 }
 
 export function validateTtlSec(ttlSec: number | undefined): number {
@@ -166,7 +168,7 @@ export function mapGrantRow(r: Record<string, unknown>, principalId: string): Me
     audience: String(r.audience),
     role: String(r.role) as Role,
     allowedScopes: parseJsonArray(r.allowed_scopes_json),
-    allowedSensitivities: parseJsonArray(r.allowed_sensitivities_json).map((s) => normalizeSensitivity(s) as Sensitivity),
+    allowedSensitivities: normalizeSensitivityList(parseJsonArray(r.allowed_sensitivities_json)) ?? [],
     allowedTools: parseJsonArray(r.allowed_tools_json),
     canWrite: Number(r.can_write) === 1,
     canDelegate: Number(r.can_delegate) === 1,

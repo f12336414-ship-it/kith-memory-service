@@ -1,7 +1,13 @@
 import {
   McpParamError, optBool, optEnum, optNumber, optString,
-  parseRecordEventsInput, reqEnum, reqInt, reqString, reqStringArray,
+  parseRecordEventsWithMeta, reqEnum, reqInt, reqString, reqStringArray,
 } from './mcp-params.js';
+import {
+  assertMcpRecordEventsAuthority,
+  assertRevisionAuthority,
+  hasRevisionAuthority,
+  resolveMcpCorrectionBasis,
+} from './provenance-policy.js';
 import { clampSidecarBudgetMs, DEFAULT_RECALL_SIDECAR_BUDGET_MS, runSidecarWithBudget } from './query-helpers.js';
 import { canReadEventRecord, canReadMemoryRecord } from './query-access.js';
 import type { MemoryQueryEngine } from './query.js';
@@ -22,6 +28,7 @@ export interface McpToolDef {
 const WRITE_TOOLS = new Set(['memory_record_event', 'memory_correct', 'memory_forget']);
 
 export function isToolAllowedForAuth(tool: McpToolDef, auth: AuthContext): boolean {
+  if (tool.name === 'memory_correct' && !hasRevisionAuthority(auth)) return false;
   if (!auth.grant) return tool.roles.includes(auth.role);
   if (tool.name === 'memory_forget') return false;
   if (!auth.grant.allowedTools.includes(tool.name)) return false;
@@ -187,9 +194,13 @@ export function buildMcpTools(opts: {
         },
       },
       run: (args, auth) => {
-        const events = parseRecordEventsInput(args, auth);
+        const { events, requestedCaptureRoles } = parseRecordEventsWithMeta(args, auth);
         const sourceId = auth.sourceId ?? 'mcp_client';
-        const results = store.appendEvents(auth.ownerId, sourceId, events, { materializeConstraints: false });
+        assertMcpRecordEventsAuthority(store.db, auth, sourceId, events, requestedCaptureRoles);
+        const results = store.appendEvents(auth.ownerId, sourceId, events, {
+          materializeConstraints: false,
+          trustedSyncWriter: false,
+        });
         return { ok: true, sourceId, ...store.getDatasetInfo(), committedSeq: store.currentSeq(auth.ownerId), results };
       },
     },
@@ -208,23 +219,27 @@ export function buildMcpTools(opts: {
         },
       },
       run: (args, auth) => {
+        assertRevisionAuthority(auth);
         const memoryId = reqString(args, 'memory_id');
         const sourceEventIds = reqStringArray(args, 'source_event_ids');
         const current = store.getMemoryById(auth.ownerId, memoryId);
         if (current && !canReadMemoryRecord(auth, current)) {
           throw new MemoryError('FORBIDDEN', 'Access denied', 403);
         }
-        for (const evId of sourceEventIds) {
+        const loadedEvents = sourceEventIds.map((evId) => {
           const ev = store.getEventById(auth.ownerId, evId);
           if (ev && !canReadEventRecord(auth, ev)) {
             throw new MemoryError('FORBIDDEN', 'Access denied', 403);
           }
-        }
+          return ev;
+        });
+        const requestedBasis = optEnum(args, 'basis', ['user_explicit', 'verified_receipt', 'model_inferred'] as const);
+        const basis = resolveMcpCorrectionBasis(auth, loadedEvents, requestedBasis);
         return store.correctMemory(auth.ownerId, {
           memoryId,
           expectedRevision: reqInt(args, 'expected_revision'),
           value: reqString(args, 'value'),
-          basis: optEnum(args, 'basis', ['user_explicit', 'verified_receipt', 'model_inferred'] as const) ?? 'user_explicit',
+          basis,
           effectiveFrom: optString(args, 'effective_from') ?? new Date().toISOString(),
           retroactive: optBool(args, 'retroactive') === true,
           sourceEventIds,

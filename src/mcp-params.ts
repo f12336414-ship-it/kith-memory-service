@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { normalizeCompartment } from './sensitivity.js';
+import { effectiveAllowedSensitivities, normalizeCompartment } from './sensitivity.js';
 import {
   assertSupportedCriticalExtensions,
   assertValidSensitivity,
@@ -82,10 +82,18 @@ export function optRecord(args: Record<string, unknown>, key: string): Record<st
 
 const MAX_RECORD_BATCH = 50;
 
-function parseOneEvent(raw: Record<string, unknown>, auth: AuthContext, label: string): EventInput {
+function parseOneEvent(
+  raw: Record<string, unknown>,
+  auth: AuthContext,
+  label: string
+): { event: EventInput; requestedCaptureRole?: string } {
   const body = optString(raw, 'body');
   if (typeof body !== 'string' || body.trim().length === 0) {
     throw new McpParamError(`${label}.body must be a non-empty string`);
+  }
+  const effAllowed = effectiveAllowedSensitivities(auth.role, auth.allowedSensitivities);
+  if (effAllowed.length === 0) {
+    throw new MemoryError('FORBIDDEN', 'Caller has empty effective allowedSensitivities', 403);
   }
   const actor = optString(raw, 'actor') ?? 'assistant';
   const kind = optString(raw, 'kind') ?? 'assistant_note';
@@ -97,14 +105,14 @@ function parseOneEvent(raw: Record<string, unknown>, auth: AuthContext, label: s
   const sensitivityRaw = optString(raw, 'sensitivity');
   let sensitivity: EventInput['sensitivity'];
   try {
-    const defaultSens = auth.grant && auth.allowedSensitivities?.length && !auth.allowedSensitivities.includes('private')
+    const defaultSens = auth.grant && auth.allowedSensitivities !== undefined && !auth.allowedSensitivities.includes('private')
       ? auth.allowedSensitivities[0]
       : 'private';
     sensitivity = assertValidSensitivity(sensitivityRaw) ?? defaultSens;
   } catch (err) {
     throw new McpParamError(err instanceof Error ? err.message : String(err));
   }
-  if (auth.grant && auth.allowedSensitivities?.length && sensitivity && !auth.allowedSensitivities.includes(sensitivity)) {
+  if (auth.grant && auth.allowedSensitivities !== undefined && (!sensitivity || !auth.allowedSensitivities.includes(sensitivity))) {
     throw new MemoryError('FORBIDDEN', `Sensitivity "${sensitivity}" exceeds grant allowedSensitivities`, 403);
   }
   const extensions = optRecord(raw, 'extensions');
@@ -129,15 +137,18 @@ function parseOneEvent(raw: Record<string, unknown>, auth: AuthContext, label: s
       }
     }
   }
+  const requestedCaptureRole = optString(raw, 'capture_role');
   const trustedLineage = auth.grant
     ? {
         rootSessionId: auth.grant.rootSessionId,
         contextId: auth.grant.contextId,
         invocationId: auth.grant.invocationId,
-        captureRole: auth.grant.mode,
+        captureRole: auth.grant.mode === 'root' && requestedCaptureRole === 'human_utterance'
+          ? 'human_utterance'
+          : auth.grant.mode,
       }
     : {};
-  return {
+  const event: EventInput = {
     sourceEventId,
     kind,
     actor,
@@ -150,16 +161,20 @@ function parseOneEvent(raw: Record<string, unknown>, auth: AuthContext, label: s
       originMessageId: optString(raw, 'origin_message_id'),
       workId,
       originScope: optString(raw, 'origin_scope') ?? auth.sourceId ?? 'main',
-      ...(optString(raw, 'capture_role') ? { captureRole: optString(raw, 'capture_role') } : {}),
+      ...(requestedCaptureRole ? { captureRole: requestedCaptureRole } : {}),
       ...trustedLineage,
     },
     ...(optRecord(raw, 'metadata') ? { metadata: optRecord(raw, 'metadata') } : {}),
     ...(extensions ? { extensions } : {}),
     ...(criticalExtensions ? { criticalExtensions } : {}),
   };
+  return { event, requestedCaptureRole };
 }
 
-export function parseRecordEventsInput(args: Record<string, unknown>, auth: AuthContext): EventInput[] {
+export function parseRecordEventsWithMeta(
+  args: Record<string, unknown>,
+  auth: AuthContext
+): { events: EventInput[]; requestedCaptureRoles: Array<string | undefined> } {
   if (args.events !== undefined) {
     if (!Array.isArray(args.events) || args.events.length === 0) {
       throw new McpParamError('Parameter "events" must be a non-empty array');
@@ -167,15 +182,24 @@ export function parseRecordEventsInput(args: Record<string, unknown>, auth: Auth
     if (args.events.length > MAX_RECORD_BATCH) {
       throw new McpParamError(`Parameter "events" exceeds max batch size of ${MAX_RECORD_BATCH}`);
     }
-    return args.events.map((item, idx) => {
+    const parsed = args.events.map((item, idx) => {
       if (!item || typeof item !== 'object' || Array.isArray(item)) {
         throw new McpParamError(`events[${idx}] must be a JSON object`);
       }
       return parseOneEvent(item as Record<string, unknown>, auth, `events[${idx}]`);
     });
+    return {
+      events: parsed.map((p) => p.event),
+      requestedCaptureRoles: parsed.map((p) => p.requestedCaptureRole),
+    };
   }
   if (args.body === undefined) {
     throw new McpParamError('Provide either "body" for a single event or non-empty "events" array');
   }
-  return [parseOneEvent(args, auth, 'event')];
+  const single = parseOneEvent(args, auth, 'event');
+  return { events: [single.event], requestedCaptureRoles: [single.requestedCaptureRole] };
+}
+
+export function parseRecordEventsInput(args: Record<string, unknown>, auth: AuthContext): EventInput[] {
+  return parseRecordEventsWithMeta(args, auth).events;
 }

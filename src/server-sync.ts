@@ -56,8 +56,11 @@ export function validateSyncEvent(ev: unknown, idx: number, auth: AuthContext): 
     }
   }
   const baseEv: EventInput = evMode ? { ...(ev as EventInput), ingestMode: evMode } : { ...(ev as EventInput) };
+  if (auth.allowedSensitivities !== undefined && auth.allowedSensitivities.length === 0) {
+    throw new MemoryError('FORBIDDEN', 'Caller has empty allowedSensitivities', 403);
+  }
   if (!auth.grant) return baseEv;
-  if (parsedSens && auth.allowedSensitivities?.length && !auth.allowedSensitivities.includes(parsedSens)) {
+  if (auth.allowedSensitivities !== undefined && (!parsedSens || !auth.allowedSensitivities.includes(parsedSens))) {
     throw new MemoryError('FORBIDDEN', `events[${idx}].sensitivity exceeds grant allowedSensitivities`, 403);
   }
   const scopes = auth.grant.allowedScopes;

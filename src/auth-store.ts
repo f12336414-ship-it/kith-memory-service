@@ -92,7 +92,7 @@ export class AuthStore {
       ...(auth.restrictedNoPrivate ? { restrictedNoPrivate: true } : {}),
       ...(auth.grantedEventIds?.length ? { grantedEventIds: [...auth.grantedEventIds] } : {}),
       ...(auth.grantedArtifactIds?.length ? { grantedArtifactIds: [...auth.grantedArtifactIds] } : {}),
-      ...(normSens?.length ? { allowedSensitivities: normSens } : {}),
+      ...(normSens !== undefined ? { allowedSensitivities: normSens } : {}),
     };
     const record: StoredTokenRecord = {
       id,
@@ -137,7 +137,7 @@ export class AuthStore {
       const storedBuf = Buffer.from(rec.tokenHash, 'hex');
       if (storedBuf.length === presentedBuf.length && timingSafeEqual(storedBuf, presentedBuf)) {
         const normSens = normalizeSensitivityList(rec.auth.allowedSensitivities);
-        matched = normSens ? { ...rec.auth, allowedSensitivities: normSens } : rec.auth;
+        matched = normSens !== undefined ? { ...rec.auth, allowedSensitivities: normSens } : rec.auth;
       }
     }
     return matched;

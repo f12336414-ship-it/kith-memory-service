@@ -70,12 +70,23 @@ test('harness-client role RBAC, memory_record_event, allowedSensitivities FTS is
     assert.equal(adminRes.status, 403);
 
     // 2. Single + batch memory_record_event under locked sourceId + dedup + cross-harness recall + worker isolation.
+    // Non-capture-owner harness-client cannot spoof actor='user' on MCP memory_record_event.
+    const spoofRes = await fetch(`${daemon.url}/mcp`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agyIssued.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'memory_record_event', arguments: { body: 'spoof user', actor: 'user' } },
+      }),
+    });
+    assert.equal(spoofRes.status, 403);
+    assert.equal((await spoofRes.json()).code, 'CAPTURE_AUTHORITY_REQUIRED');
+
     const singleRes = await rpc(daemon.url, agyIssued.token, 'tools/call', {
       name: 'memory_record_event',
       arguments: {
         body: 'AGY 决策：采用独立 kith-memory-service 仓库保存记忆。',
-        actor: 'user',
-        source_event_id: 'agy:conv1:step:1:user',
+        source_event_id: 'agy:conv1:step:1:note',
         conversation_id: 'conv1',
         occurred_at: '2026-12-26T09:00:00.000Z',
       },
@@ -88,7 +99,7 @@ test('harness-client role RBAC, memory_record_event, allowedSensitivities FTS is
       name: 'memory_record_event',
       arguments: {
         events: [
-          { body: 'AGY 决策：采用独立 kith-memory-service 仓库保存记忆。', actor: 'user', source_event_id: 'agy:conv1:step:1:user', conversation_id: 'conv1', occurred_at: '2026-12-26T09:00:00.000Z' },
+          { body: 'AGY 决策：采用独立 kith-memory-service 仓库保存记忆。', source_event_id: 'agy:conv1:step:1:note', conversation_id: 'conv1', occurred_at: '2026-12-26T09:00:00.000Z' },
           { body: 'AGY 回复：已完成仓库拆分和网关接入。', actor: 'assistant', source_event_id: 'agy:conv1:step:2:assistant', conversation_id: 'conv1', occurred_at: '2026-12-26T09:00:05.000Z' },
         ],
       },
@@ -105,12 +116,30 @@ test('harness-client role RBAC, memory_record_event, allowedSensitivities FTS is
     const workerRecall = await rpc(daemon.url, workerTok, 'tools/call', { name: 'memory_recall', arguments: { query: 'kith-memory-service' } });
     assert.equal(JSON.parse(workerRecall.result.content[0].text).items.length, 0);
 
-    // 3. POST /v1/sync/events works for harness-client and locks sourceId (ignores spoofed sourceId).
+    // 3. POST /v1/sync/events rejects live mode for harness-client, and works in backfill mode while locking sourceId.
+    const liveSyncDenied = await fetch(`${daemon.url}/v1/sync/events`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agyIssued.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceId: 'spoofed_source',
+        events: [{
+          sourceEventId: 'agy:live-denied:1',
+          kind: 'chat.user',
+          actor: 'user',
+          body: 'live 模式应被拒绝',
+          occurredAt: '2026-12-26T10:00:00Z',
+        }],
+      }),
+    });
+    assert.equal(liveSyncDenied.status, 403);
+    assert.equal((await liveSyncDenied.json()).code, 'SYNC_WRITER_REQUIRED');
+
     const syncRes = await fetch(`${daemon.url}/v1/sync/events`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${agyIssued.token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         sourceId: 'spoofed_source',
+        ingest_mode: 'backfill',
         events: [{
           sourceEventId: 'agy:spoof-check:1',
           kind: 'chat.user',

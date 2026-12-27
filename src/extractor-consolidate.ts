@@ -2,6 +2,7 @@ import { insertCognitionProposal } from './cognition-proposals.js';
 import type { ExtractedMemoryCandidate } from './cognition-types.js';
 import { verifyCognitionCandidate } from './cognition-verifier.js';
 import { extractTopicTokens, hasTopicOverlap, textMentionsAlias } from './directives.js';
+import { isNonUserOrNoteEvent, isTrustedReceiptEvent } from './provenance-policy.js';
 import { mapMemoryRow } from './row-mappers.js';
 import {
   correctMemoryNoTx,
@@ -106,13 +107,15 @@ function consolidateCandidatesWithWriters(
   };
   const nowIso = new Date().toISOString();
   for (const cand of candidates) {
-    if (cand.proposalStatus) {
-      insertCognitionProposal(
-        store, ownerId, event, cand, cand.proposalStatus,
-        cand.proposalReason ?? (cand.proposalStatus === 'shadow' ? 'shadow_mode' : 'rejected'),
-        null, nowIso
-      );
-      if (cand.proposalStatus === 'rejected') summary.rejected = (summary.rejected ?? 0) + 1;
+    const forceShadowNote = isNonUserOrNoteEvent(event)
+      && event.kind !== 'memory_doc'
+      && !(cand.basis === 'verified_receipt' && cand.trustedReceipt && isTrustedReceiptEvent(event));
+    if (cand.proposalStatus || forceShadowNote) {
+      const status = cand.proposalStatus ?? 'shadow';
+      const reason = cand.proposalReason ?? (forceShadowNote ? 'assistant_note_proposal_only' : (status === 'shadow' ? 'shadow_mode' : 'rejected'));
+      const shadowCand = forceShadowNote ? { ...cand, basis: 'model_inferred' as const } : cand;
+      insertCognitionProposal(store, ownerId, event, shadowCand, status, reason, null, nowIso);
+      if (status === 'rejected') summary.rejected = (summary.rejected ?? 0) + 1;
       continue;
     }
     if (cand.operation !== 'withdraw') {

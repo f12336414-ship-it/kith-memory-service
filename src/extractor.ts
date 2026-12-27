@@ -11,6 +11,7 @@ import { parseMetadataCandidates } from './cognition-proposals.js';
 import {
   consolidateExtractedCandidates, type ConsolidationSummary,
 } from './extractor-consolidate.js';
+import { isNonUserOrNoteEvent } from './provenance-policy.js';
 import {
   deriveClaimAccess,
   normalizeCompartment,
@@ -84,11 +85,17 @@ export class RuleBasedMemoryExtractor implements MemoryExtractorAdapter {
       return { ...c, appliesTo: rec.appliesTo, sensitivity: rec.sensitivity };
     };
 
+    const body = event.body.trim();
+    if (event.kind === 'memory_doc') return this.extractFromMemoryDoc(event, body).map(bindAccess);
+
+    if (isNonUserOrNoteEvent(event)) {
+      const nonUserMeta = parseMetadataCandidates(event);
+      return nonUserMeta.length > 0 ? nonUserMeta.map(bindAccess) : [];
+    }
+
     const metaCandidates = parseMetadataCandidates(event);
     if (metaCandidates.length > 0) return metaCandidates.map(bindAccess);
 
-    const body = event.body.trim();
-    if (event.kind === 'memory_doc') return this.extractFromMemoryDoc(event, body).map(bindAccess);
     if (event.kind !== 'user_message' && event.kind !== 'chat.user' && event.kind !== 'constraint' && event.kind !== 'decision') {
       return [];
     }

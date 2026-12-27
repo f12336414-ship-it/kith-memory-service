@@ -234,7 +234,8 @@ test('P2: canonical event identity dedup, distinct assistant_note safety, and cr
     const owner = 'owner_p2_tomb';
     const query = new MemoryQueryEngine(store);
     const recordTool = buildMcpTools({ store, query }).find((t) => t.name === 'memory_record_event');
-    const codexAuth = { ownerId: owner, role: 'harness-client', sourceId: 'codex_local', allowedSensitivities: ['public', 'private'] };
+    const codexCaptureAuth = { ownerId: owner, role: 'sync-writer', sourceId: 'codex_local', allowedSensitivities: ['public', 'private'] };
+    const mcpCaptureAuth = { ownerId: owner, role: 'sync-writer', sourceId: 'mcp_client', allowedSensitivities: ['public', 'private'] };
     const mcpAuth = { ownerId: owner, role: 'harness-client', sourceId: 'mcp_client', allowedSensitivities: ['public', 'private'] };
     const oldDt = '2026-01-02T00:00:00.000Z';
 
@@ -243,7 +244,7 @@ test('P2: canonical event identity dedup, distinct assistant_note safety, and cr
     const note1 = recordTool.run({
       body: secretBody, actor: 'user', work_id: 'main', sensitivity: 'private',
       conversation_id: 'sample', occurred_at: oldDt,
-    }, codexAuth).results[0];
+    }, codexCaptureAuth).results[0];
     assert.equal(note1.status, 'inserted');
     store.forgetSource(owner, { targetKind: 'event', targetId: note1.eventId, operationId: 'op_forget_sample' });
 
@@ -264,7 +265,7 @@ test('P2: canonical event identity dedup, distinct assistant_note safety, and cr
     const mcpTurn = recordTool.run({
       body: '统一架构决定：保留 SQLite', actor: 'user', work_id: 'main',
       conversation_id: 'conv_dedup', turn_id: 'msg_dedup_1', occurred_at: '2026-12-26T05:00:00.000Z',
-    }, mcpAuth).results[0];
+    }, mcpCaptureAuth).results[0];
     assert.equal(mcpTurn.status, 'inserted');
     for (let i = 0; i < 9; i += 1) {
       const r = store.appendEvents(owner, 'codex_local', [{

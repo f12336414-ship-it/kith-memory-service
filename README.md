@@ -18,7 +18,7 @@ Standalone personal long-term memory infrastructure designed to outlive any sing
 | --- | --- | --- |
 | `supervisor-reader` | `memory_recall`, `memory_timeline`, `memory_source`, `memory_reflect` | `/v1/health`, `/v1/identities` (GET), `/v1/digests`, `/v1/constraints/active`, blob GET |
 | `work-scoped-reader` | `memory_recall`, `memory_timeline`, `memory_source` (scoped to `workId` + `global`) | `/v1/health`, `/v1/identities` (GET), `/v1/constraints/active`, scoped blob GET |
-| `harness-client` | `memory_recall`, `memory_timeline`, `memory_source`, `memory_reflect`, `memory_record_event`, `memory_correct` (no `memory_forget`) | `/v1/health`, `/v1/sync/events` (sourceId locked), `/v1/identities` (GET/POST), `/v1/digests`, `/v1/constraints/active`, blob GET (no `/v1/admin/*`) |
+| `harness-client` | `memory_recall`, `memory_timeline`, `memory_source`, `memory_reflect`, `memory_record_event` (`assistant_note` only), `memory_correct` (no `memory_forget`) | `/v1/health`, `/v1/sync/events` (`backfill` only, sourceId locked), `/v1/identities` (GET/POST), `/v1/digests`, `/v1/constraints/active`, blob GET (no `/v1/admin/*`) |
 | `sync-writer` | `memory_record_event` | `/v1/health`, `/v1/sync/events`, `/v1/sync/changes`, `/v1/blobs/*` (PUT/GET), `/v1/identities`, `/v1/works`, `/v1/constraints/active` |
 | `mutator` | All 7 MCP tools including `memory_forget` | Reader routes + `/v1/constraints/active` |
 | `admin` | All 7 MCP tools | All routes including `/v1/admin/*` |

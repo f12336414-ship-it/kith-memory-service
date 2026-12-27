@@ -45,7 +45,7 @@ export function normalizeSensitivity(raw: unknown): Sensitivity {
 }
 
 export function normalizeSensitivityList(values: readonly string[] | undefined): Sensitivity[] | undefined {
-  if (!values || values.length === 0) return undefined;
+  if (values === undefined) return undefined;
   const out: Sensitivity[] = [];
   for (const v of values) {
     const parsed = parseSensitivityInput(v);
@@ -53,7 +53,7 @@ export function normalizeSensitivityList(values: readonly string[] | undefined):
       out.push(parsed.value);
     }
   }
-  return out.length > 0 ? out : undefined;
+  return out;
 }
 
 export function maxSensitivity(...values: ReadonlyArray<Sensitivity | null | undefined>): Sensitivity {
@@ -166,7 +166,7 @@ export function effectiveAllowedSensitivities(
   allowedSensitivities?: readonly string[]
 ): Sensitivity[] {
   const { hardCeiling, defaultAllowed } = roleSensitivityCeiling(role);
-  if (!allowedSensitivities || allowedSensitivities.length === 0) {
+  if (allowedSensitivities === undefined) {
     return [...defaultAllowed];
   }
   const normalized = normalizeSensitivityList(allowedSensitivities) ?? [];
