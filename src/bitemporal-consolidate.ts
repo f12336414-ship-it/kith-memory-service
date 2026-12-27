@@ -6,6 +6,7 @@ import {
   correctMemoryNoTx,
   createMemoryNoTx,
   insertHistoricalMemoryRevisionNoTx,
+  nextMonotonicIso,
   resolveClaimAccessInTx,
   withdrawMemoryNoTx,
 } from './store-mutations-inner.js';
@@ -117,17 +118,16 @@ function handleLateHistoricalBackfill(
     const nextLater = slices.find((s) => parseIsoUtcMs(s.validFrom) > candMs);
     const validTo = exactSlice.validTo ?? nextLater?.validFrom ?? existing.validFrom;
     assertValidTemporalInterval(candValidFrom, validTo);
+    const effNow = nextMonotonicIso(exactSlice.recordedAt, nowIso);
     store.db.prepare('UPDATE memories SET recorded_to = ? WHERE owner_id = ? AND memory_id = ? AND revision = ?')
-      .run(nowIso, ownerId, exactSlice.memoryId, exactSlice.revision);
-    store.db.prepare('DELETE FROM memories_fts WHERE owner_id = ? AND memory_id = ? AND revision = ?')
-      .run(ownerId, exactSlice.memoryId, exactSlice.revision);
+      .run(effNow, ownerId, exactSlice.memoryId, exactSlice.revision);
     const backfilled = insertHistoricalMemoryRevisionNoTx(store, ownerId, {
       memoryId: existing.memoryId, kind: existing.kind, subjectKey: existing.subjectKey,
       subject: cand.subject, value: cand.value, appliesTo: cand.appliesTo,
       basis: cand.basis, generatorVersion: cand.generatorVersion,
       validFrom: candValidFrom, validTo, sourceEventIds: [event.eventId],
       artifactIds: cand.artifactIds, metadata: candMeta, sensitivity: cand.sensitivity,
-    }, nowIso);
+    }, effNow);
     store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)')
       .run(ownerId, 'memory_historical_backfilled', JSON.stringify({ memoryId: backfilled.memoryId, revision: backfilled.revision, eventId: event.eventId }), nowIso);
     summary.evolved += 1;

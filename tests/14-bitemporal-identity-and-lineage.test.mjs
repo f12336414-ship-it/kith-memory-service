@@ -126,16 +126,19 @@ test('Non-retroactive SQLite->Postgres evolution and knownAt-only revision dedup
     });
     const rev1 = store.getMemoryById(owner, 'mem_db', 1);
     assert.equal(rev1.status, 'superseded');
-    assert.equal(rev1.validTo, '2026-06-01T00:00:00.000Z');
-    assert.equal(rev1.recordedTo, null);
+    assert.equal(rev1.validTo, null, 'Append-only bitemporal close must never mutate prior belief valid_to in place');
+    assert.equal(rev1.recordedTo, rev2.recordedAt);
 
-    // asOf before switch -> SQLite; after switch -> Postgres
+    // asOf before switch -> SQLite; after switch -> Postgres; asOf after switch at tKnownRev1 -> SQLite (append-only belief!)
     const beforeSwitch = query.recall({ query: 'Database backend', asOf: '2026-03-01T00:00:00.000Z' }, sup);
-    assert.ok(beforeSwitch.items.some((i) => i.id === 'mem_db' && i.revision === 1 && i.text.includes('SQLite')));
-    assert.ok(beforeSwitch.items.every((i) => i.revision !== 2));
+    assert.ok(beforeSwitch.items.some((i) => i.id === 'mem_db' && i.text.includes('SQLite')));
+    assert.ok(beforeSwitch.items.every((i) => i.revision !== rev2.revision));
+
+    const afterSwitchBeforeKnowledge = query.recall({ query: 'Database backend', asOf: '2026-07-01T00:00:00.000Z', knownAt: tKnownRev1 }, sup);
+    assert.ok(afterSwitchBeforeKnowledge.items.some((i) => i.id === 'mem_db' && i.revision === 1 && i.text.includes('SQLite')));
 
     const afterSwitch = query.recall({ query: 'Database backend', asOf: '2026-07-01T00:00:00.000Z' }, sup);
-    assert.ok(afterSwitch.items.some((i) => i.id === 'mem_db' && i.revision === 2 && i.text.includes('Postgres')));
+    assert.ok(afterSwitch.items.some((i) => i.id === 'mem_db' && i.revision === rev2.revision && i.text.includes('Postgres')));
     assert.ok(afterSwitch.items.every((i) => i.revision !== 1));
 
     // knownAt-only (no asOf) at tKnownRev1 returns superseded rev 1!

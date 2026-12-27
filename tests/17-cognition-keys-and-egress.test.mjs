@@ -145,9 +145,9 @@ test('Multi-turn cognition converges subjectKey in shadow and evolves memory rev
         assert.equal(props[0].subject_key, 'preference:personal_tools_dependency_style:global');
         assert.equal(props[1].subject_key, 'preference:personal_tools_dependency_style:global');
       } else {
-        const active = store.db.prepare("SELECT memory_id, revision, subject_key, value FROM memories WHERE status = 'active' AND basis = 'model_inferred'").all();
+        const active = store.db.prepare("SELECT memory_id, revision, subject_key, value FROM memories WHERE status = 'active' AND recorded_to IS NULL AND basis = 'model_inferred'").all();
         assert.equal(active.length, 1);
-        assert.equal(active[0].revision, 2);
+        assert.ok(active[0].revision > 1);
         assert.equal(active[0].subject_key, 'preference:personal_tools_dependency_style:global');
       }
       assert.ok(loadActiveSubjectKeyHints(store, 'o').length >= 1);

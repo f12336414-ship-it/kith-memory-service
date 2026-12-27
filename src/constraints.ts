@@ -253,6 +253,6 @@ export function constraintRelevantToRecall(
 }
 
 export function withdrawConstraintsForEvents(store: MemoryCoreStore, ownerId: string, eventIds: readonly string[]): void {
-  const stmt = store.db.prepare(`UPDATE constraints SET status = 'withdrawn', summary = '[deleted]' WHERE owner_id = ? AND source_event_id = ?`);
+  const stmt = store.db.prepare(`UPDATE constraints SET status = 'withdrawn', action_key = 'deleted', summary = '[deleted]' WHERE owner_id = ? AND source_event_id = ?`);
   for (const eid of eventIds) stmt.run(ownerId, eid);
 }

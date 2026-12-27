@@ -151,7 +151,7 @@ export function forgetSourceInTx(store: ForgetStorePort, ownerId: string, req: F
           const rev = Number(m.revision);
           if (remaining.length === 0) {
             if (!revokedMemoryIds.includes(mid)) revokedMemoryIds.push(mid);
-            store.db.prepare(`UPDATE memories SET status = 'withdrawn', value = '[deleted]', source_event_ids_json = '[]', metadata_json = NULL, extensions_json = NULL, critical_extensions_json = NULL, recorded_to = COALESCE(recorded_to, ?) WHERE owner_id = ? AND memory_id = ? AND revision = ?`).run(now, ownerId, mid, rev);
+            store.db.prepare(`UPDATE memories SET status = 'withdrawn', subject = '[deleted]', subject_key = 'deleted:' || memory_id, value = '[deleted]', source_event_ids_json = '[]', metadata_json = NULL, extensions_json = NULL, critical_extensions_json = NULL, recorded_to = COALESCE(recorded_to, ?) WHERE owner_id = ? AND memory_id = ? AND revision = ?`).run(now, ownerId, mid, rev);
             store.db.prepare('DELETE FROM memories_fts WHERE owner_id = ? AND memory_id = ? AND revision = ?').run(ownerId, mid, rev);
             const list = withdrawnByMem.get(mid) ?? [];
             list.push(rev);
@@ -202,7 +202,7 @@ export function forgetSourceInTx(store: ForgetStorePort, ownerId: string, req: F
         revokedMemoryIds.push(m.memoryId);
         const keyHash = sha256Hex(`${ownerId}|memory|${m.memoryId}`);
         tombstoneHashes.push(keyHash);
-        store.db.prepare(`UPDATE memories SET status = 'withdrawn', value = '[deleted]', metadata_json = NULL, extensions_json = NULL, critical_extensions_json = NULL, recorded_to = COALESCE(recorded_to, ?) WHERE owner_id = ? AND memory_id = ?`).run(now, ownerId, m.memoryId);
+        store.db.prepare(`UPDATE memories SET status = 'withdrawn', subject = '[deleted]', subject_key = 'deleted:' || memory_id, value = '[deleted]', source_event_ids_json = '[]', metadata_json = NULL, extensions_json = NULL, critical_extensions_json = NULL, recorded_to = COALESCE(recorded_to, ?) WHERE owner_id = ? AND memory_id = ?`).run(now, ownerId, m.memoryId);
         store.db.prepare('DELETE FROM memories_fts WHERE owner_id = ? AND memory_id = ?').run(ownerId, m.memoryId);
         deleteDerivedProposalsAndDigests(store, ownerId, [], [m.memoryId]);
         store.db.prepare('INSERT OR REPLACE INTO tombstones (owner_id, key_hash, target_kind, target_id, operation_id, recorded_at) VALUES (?, ?, ?, ?, ?, ?)')

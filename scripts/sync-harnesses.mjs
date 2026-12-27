@@ -469,6 +469,48 @@ function readPriorLineage(state) {
   return normalizeLineage(state.lineage) ?? normalizeLineage(state);
 }
 
+function isLineageDiverged(prior, current) {
+  if (!prior || !current) return false;
+  return (
+    current.epoch !== prior.epoch
+    || current.generationId !== prior.generationId
+    || current.committedSeq < prior.committedSeq
+  );
+}
+
+function readEffectivePriorLineage(state, harness, targets) {
+  const globalPrior = readPriorLineage(state);
+  const byHarness = state.lineageByHarness && typeof state.lineageByHarness === 'object'
+    ? state.lineageByHarness
+    : null;
+  if (harness !== 'all') {
+    return normalizeLineage(byHarness?.[harness]) ?? globalPrior;
+  }
+  if (globalPrior) return globalPrior;
+  for (const t of targets) {
+    const hPrior = normalizeLineage(byHarness?.[t.harness]);
+    if (hPrior) return hPrior;
+  }
+  return null;
+}
+
+function hasAnyDivergedLineage(state, harness, targets, currentLineage) {
+  const globalPrior = readPriorLineage(state);
+  const byHarness = state.lineageByHarness && typeof state.lineageByHarness === 'object'
+    ? state.lineageByHarness
+    : null;
+  if (harness !== 'all') {
+    const prior = normalizeLineage(byHarness?.[harness]) ?? globalPrior;
+    return isLineageDiverged(prior, currentLineage);
+  }
+  if (isLineageDiverged(globalPrior, currentLineage)) return true;
+  for (const t of targets) {
+    const prior = normalizeLineage(byHarness?.[t.harness]) ?? globalPrior;
+    if (isLineageDiverged(prior, currentLineage)) return true;
+  }
+  return false;
+}
+
 async function fetchHealthLineage(baseUrl, token) {
   const res = await fetch(`${baseUrl.replace(/\/$/, '')}/v1/health`, {
     method: 'GET',
@@ -563,7 +605,34 @@ function replacePendingConflictsForFile(state, filePath, freshConflicts) {
   state.pendingConflicts = kept;
 }
 
-async function sendEventsForFile({ harness, filePath, events, eventLines, startLine, state, baseUrl, token, sourceId }) {
+function mergePendingConflictsForFile(state, filePath, freshConflicts, resolvedEventIds) {
+  const freshById = new Map(freshConflicts.map((c) => [c.sourceEventId, c]));
+  const kept = [];
+  const seenFresh = new Set();
+  for (const item of state.pendingConflicts) {
+    if (item.file !== filePath) {
+      kept.push(item);
+      continue;
+    }
+    if (resolvedEventIds.has(item.sourceEventId)) continue;
+    const updated = freshById.get(item.sourceEventId);
+    if (updated) {
+      kept.push({ ...updated, detectedAt: item.detectedAt });
+      seenFresh.add(item.sourceEventId);
+    } else {
+      kept.push(item);
+    }
+  }
+  for (const next of freshConflicts) {
+    if (!seenFresh.has(next.sourceEventId)) kept.push(next);
+  }
+  state.pendingConflicts = kept;
+}
+
+async function sendEventsForFile({
+  harness, filePath, events, eventLines, startLine, state, baseUrl, token, sourceId,
+  preserveUnresolvedConflicts = false,
+}) {
   let sent = 0;
   let inserted = 0;
   let deduplicated = 0;
@@ -575,6 +644,7 @@ async function sendEventsForFile({ harness, filePath, events, eventLines, startL
   let prefixBroken = false;
   let latestLineage = null;
   const fileNewConflicts = [];
+  const resolvedEventIds = new Set();
   const nowIso = new Date().toISOString();
 
   if (events.length > 0) {
@@ -606,6 +676,7 @@ async function sendEventsForFile({ harness, filePath, events, eventLines, startL
           : resultRows.find((row) => row?.sourceEventId === reqEv.sourceEventId);
         const status = item?.status;
         if (status === 'inserted' || status === 'deduplicated' || status === 'tombstoned') {
+          resolvedEventIds.add(reqEv.sourceEventId);
           if (status === 'inserted') inserted += 1;
           else if (status === 'deduplicated') deduplicated += 1;
           else tombstoned += 1;
@@ -638,8 +709,16 @@ async function sendEventsForFile({ harness, filePath, events, eventLines, startL
       }
     }
   }
-  replacePendingConflictsForFile(state, filePath, fileNewConflicts);
-  return { sent, inserted, deduplicated, conflicts, tombstoned, missingArtifact, errors, contiguousLine, prefixBroken, fileNewConflicts, latestLineage };
+  if (preserveUnresolvedConflicts) {
+    mergePendingConflictsForFile(state, filePath, fileNewConflicts, resolvedEventIds);
+  } else {
+    replacePendingConflictsForFile(state, filePath, fileNewConflicts);
+  }
+  const filePendingConflicts = state.pendingConflicts.filter((c) => c.file === filePath);
+  return {
+    sent, inserted, deduplicated, conflicts, tombstoned, missingArtifact, errors,
+    contiguousLine, prefixBroken, fileNewConflicts, filePendingConflicts, resolvedEventIds, latestLineage,
+  };
 }
 
 async function syncTarget({ harness, files, state, stateFile, dryRun, baseUrl, token, sourceId, maxEvents, projectFilter }) {
@@ -746,7 +825,7 @@ async function syncTarget({ harness, files, state, stateFile, dryRun, baseUrl, t
 
 async function runDivergenceFlow({
   targets, state, stateFile, dryRun, baseUrl, projectFilter,
-  previousLineage, currentLineage, reconcileCatchup, acceptRollback, harness,
+  previousLineage, currentLineage, reconcileCatchup, acceptRollback, harness, maxEvents, sinceMs,
 }) {
   const perHarness = [];
   const allPresent = [];
@@ -834,6 +913,8 @@ async function runDivergenceFlow({
     state.pendingConflicts = state.pendingConflicts.filter((c) => harness !== 'all' && c.harness !== harness);
     const rollbackAcceptedAt = new Date().toISOString();
     state.version = 3;
+    if (!state.lineageByHarness || typeof state.lineageByHarness !== 'object') state.lineageByHarness = {};
+    for (const t of targets) state.lineageByHarness[t.harness] = currentLineage;
     state.lineage = currentLineage;
     state.rollbackAcceptedAt = rollbackAcceptedAt;
     state.skippedMissingCount = missingCount;
@@ -877,6 +958,8 @@ async function runDivergenceFlow({
 
   const results = [];
   let finalLineage = currentLineage;
+  let totalReplayed = 0;
+  let truncatedByLimit = false;
   for (const { target, scan, checked } of scannedByHarness) {
     const missingSet = new Set(checked.missing);
     let discovered = 0;
@@ -895,22 +978,39 @@ async function runDivergenceFlow({
         state.files[entry.file.path] = {
           mtimeMs: entry.file.mtimeMs, size: entry.file.size, ino: entry.file.ino, firstLineHash: entry.fHash,
           syncedLines: entry.parsed.totalLines, partial: false, hasPendingConflicts: false, skippedManaged: true,
+          reconciledGenerationId: currentLineage.generationId,
         };
+        if (stateFile) writeJsonAtomic(stateFile, state);
         continue;
       }
-      filesScanned += 1;
-      const toReplay = [];
-      const toReplayLines = [];
+      const allToReplay = [];
+      const allToReplayLines = [];
       for (let i = 0; i < entry.parsed.events.length; i += 1) {
         if (missingSet.has(entry.parsed.events[i].sourceEventId)) {
-          toReplay.push(entry.parsed.events[i]);
-          toReplayLines.push(entry.parsed.eventLines[i]);
+          allToReplay.push(entry.parsed.events[i]);
+          allToReplayLines.push(entry.parsed.eventLines[i]);
         }
       }
+      let toReplay = allToReplay;
+      let toReplayLines = allToReplayLines;
+      let fileTruncated = false;
+      if (maxEvents !== undefined) {
+        const remaining = Math.max(0, maxEvents - totalReplayed);
+        if (toReplay.length > remaining) {
+          toReplay = toReplay.slice(0, remaining);
+          toReplayLines = toReplayLines.slice(0, remaining);
+          fileTruncated = true;
+          truncatedByLimit = true;
+        }
+      }
+      if (fileTruncated && toReplay.length === 0) continue;
+      filesScanned += 1;
       discovered += toReplay.length;
+      totalReplayed += toReplay.length;
       const res = await sendEventsForFile({
         harness: target.harness, filePath: entry.file.path, events: toReplay, eventLines: toReplayLines,
         startLine: 0, state, baseUrl, token: target.token, sourceId: target.sourceId,
+        preserveUnresolvedConflicts: true,
       });
       sent += res.sent;
       inserted += res.inserted;
@@ -921,12 +1021,21 @@ async function runDivergenceFlow({
       errors += res.errors;
       if (res.latestLineage) finalLineage = res.latestLineage;
 
+      const prevFileState = state.files[entry.file.path];
       const hasTrailingIncomplete = entry.parsed.lastParsedLine < entry.parsed.totalLines;
-      const hasPendingConflicts = res.fileNewConflicts.length > 0;
-      const syncedLines = res.prefixBroken ? res.contiguousLine : entry.parsed.lastParsedLine;
+      const hasPendingConflicts = res.filePendingConflicts.length > 0;
+      const fileCompleted = !fileTruncated && !res.prefixBroken && !hasTrailingIncomplete && !hasPendingConflicts;
+      const syncedLines = res.prefixBroken
+        ? res.contiguousLine
+        : (fileTruncated
+          ? (toReplayLines.length > 0 ? toReplayLines[toReplayLines.length - 1] : (prevFileState?.syncedLines ?? 0))
+          : (hasPendingConflicts ? (prevFileState?.syncedLines ?? res.contiguousLine) : entry.parsed.lastParsedLine));
       state.files[entry.file.path] = {
         mtimeMs: entry.file.mtimeMs, size: entry.file.size, ino: entry.file.ino, firstLineHash: entry.fHash,
-        syncedLines, partial: res.prefixBroken || hasTrailingIncomplete || hasPendingConflicts, hasPendingConflicts,
+        syncedLines, partial: !fileCompleted, hasPendingConflicts,
+        ...(fileCompleted
+          ? { reconciledGenerationId: currentLineage.generationId }
+          : (prevFileState?.reconciledGenerationId ? { reconciledGenerationId: prevFileState.reconciledGenerationId } : {})),
       };
       if (stateFile) writeJsonAtomic(stateFile, state);
     }
@@ -943,13 +1052,21 @@ async function runDivergenceFlow({
   const totalMissingArt = results.reduce((s, r) => s + r.missingArtifact, 0);
   const totalErrors = results.reduce((s, r) => s + r.errors, 0);
   const ok = totalConflicts === 0 && totalMissingArt === 0 && totalErrors === 0 && activePending.length === 0;
+  const scoped = Boolean(projectFilter || harness !== 'all' || sinceMs !== undefined);
+  const scopedOrPartial = Boolean(scoped || truncatedByLimit || !ok || state.pendingConflicts.length > 0);
   if (ok) {
     const primaryTok = targets.find((t) => t.token)?.token;
     if (primaryTok) finalLineage = await fetchHealthLineage(baseUrl, primaryTok);
-    state.version = 3;
-    state.lineage = finalLineage;
-    writeJsonAtomic(stateFile, state);
   }
+  state.version = 3;
+  if (!state.lineageByHarness || typeof state.lineageByHarness !== 'object') state.lineageByHarness = {};
+  if (!scopedOrPartial) {
+    state.lineage = finalLineage;
+    for (const t of targets) state.lineageByHarness[t.harness] = finalLineage;
+  } else if (ok && !projectFilter && sinceMs === undefined && !truncatedByLimit && harness !== 'all') {
+    state.lineageByHarness[harness] = finalLineage;
+  }
+  if (stateFile) writeJsonAtomic(stateFile, state);
   console.log(JSON.stringify({
     ok,
     status: ok ? 'reconciled_catchup' : 'reconcile_catchup_failed',
@@ -957,6 +1074,9 @@ async function runDivergenceFlow({
     baseUrl,
     previousLineage,
     currentLineage: finalLineage,
+    scoped,
+    truncatedByLimit,
+    lineageAdvanced: !scopedOrPartial,
     presentCount,
     tombstonedCount,
     missingCount,
@@ -1005,7 +1125,6 @@ async function main() {
   const state = fs.existsSync(stateFile)
     ? JSON.parse(fs.readFileSync(stateFile, 'utf8'))
     : { version: 3, files: {}, pendingConflicts: [], lineage: null };
-  const previousLineage = readPriorLineage(state);
   if (!state.files || typeof state.files !== 'object') state.files = {};
   if (!Array.isArray(state.pendingConflicts)) state.pendingConflicts = [];
 
@@ -1027,38 +1146,36 @@ async function main() {
     });
   }
 
+  const globalPriorLineage = readPriorLineage(state);
+  const previousLineage = readEffectivePriorLineage(state, harness, targets);
   const primaryToken = targets.find((t) => t.token)?.token;
-  const shouldCheckHealth = !dryRun || reconcileCatchup || acceptRollback || Boolean(previousLineage && primaryToken);
+  const shouldCheckHealth = !dryRun || reconcileCatchup || acceptRollback || Boolean((previousLineage || globalPriorLineage) && primaryToken);
   let currentLineage = null;
   if (shouldCheckHealth) {
     if (!primaryToken) {
       throw new Error(`Missing token for ${harness}`);
     }
     currentLineage = await fetchHealthLineage(baseUrl, primaryToken);
-    if (previousLineage && currentLineage.datasetId !== previousLineage.datasetId) {
+    const datasetCheckPrior = previousLineage ?? globalPriorLineage;
+    if (datasetCheckPrior && currentLineage.datasetId !== datasetCheckPrior.datasetId) {
       console.log(JSON.stringify({
         ok: false,
         status: 'dataset_mismatch',
         dryRun,
         baseUrl,
-        previousLineage,
+        previousLineage: datasetCheckPrior,
         currentLineage,
-        error: `Target datasetId (${currentLineage.datasetId}) does not match prior state (${previousLineage.datasetId}); refusing automatic replay.`,
+        error: `Target datasetId (${currentLineage.datasetId}) does not match prior state (${datasetCheckPrior.datasetId}); refusing automatic replay.`,
       }, null, 2));
       process.exitCode = 3;
       return;
     }
-    const diverged = Boolean(
-      previousLineage && (
-        currentLineage.epoch !== previousLineage.epoch
-        || currentLineage.generationId !== previousLineage.generationId
-        || currentLineage.committedSeq < previousLineage.committedSeq
-      )
-    );
+    const diverged = hasAnyDivergedLineage(state, harness, targets, currentLineage);
     if (diverged || reconcileCatchup || acceptRollback) {
       await runDivergenceFlow({
         targets, state, stateFile, dryRun, baseUrl, projectFilter,
-        previousLineage, currentLineage, reconcileCatchup, acceptRollback, harness,
+        previousLineage: previousLineage ?? globalPriorLineage, currentLineage,
+        reconcileCatchup, acceptRollback, harness, maxEvents, sinceMs,
       });
       return;
     }
@@ -1076,7 +1193,19 @@ async function main() {
   }
   if (!dryRun) {
     state.version = 3;
-    if (finalLineage) state.lineage = finalLineage;
+    if (finalLineage) {
+      if (!state.lineageByHarness || typeof state.lineageByHarness !== 'object') state.lineageByHarness = {};
+      for (const t of targets) state.lineageByHarness[t.harness] = finalLineage;
+      const globalStillDiverged = Boolean(
+        globalPriorLineage && (
+          finalLineage.epoch !== globalPriorLineage.epoch
+          || finalLineage.generationId !== globalPriorLineage.generationId
+        )
+      );
+      if (harness === 'all' || !globalStillDiverged) {
+        state.lineage = finalLineage;
+      }
+    }
     writeJsonAtomic(stateFile, state);
   }
   if (finalLineage) summary.lineage = finalLineage;

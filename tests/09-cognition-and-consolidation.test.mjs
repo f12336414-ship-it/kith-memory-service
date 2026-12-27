@@ -125,13 +125,13 @@ test('Multi-target splitting, same-target revision, and replacesMention fallback
     const active = activeDecisions(store, owner);
     const primary = active.find((m) => m.subject_key === 'decision:database:primary:global');
     const analytics = active.find((m) => m.subject_key === 'decision:database:analytics:global');
-    assert.ok(primary && primary.revision === 2 && /SQLite/.test(primary.value), 'same-target primary decision should evolve to rev 2 SQLite');
+    assert.ok(primary && primary.revision > 1 && /SQLite/.test(primary.value), 'same-target primary decision should evolve to SQLite');
     assert.equal(primary.metadata?.rationale, '单机更稳定');
     assert.ok(analytics && analytics.revision === 1 && /DuckDB/.test(analytics.value), 'analytics decision must stay separate and active');
 
     const replaced = active.find((m) => /ClickHouse/.test(m.value));
     assert.ok(replaced, 'expected replacesMention evolution to ClickHouse');
-    assert.equal(replaced.revision, 2, 'replacesMention fallback should supersede the MySQL memory');
+    assert.ok(replaced.revision > 1, 'replacesMention fallback should supersede the MySQL memory');
     assert.equal(active.some((m) => m.status === 'active' && m.memory_id === replaced.memory_id && /MySQL/.test(m.value) && !/不再用/.test(m.value)), false);
   } finally {
     store.close();

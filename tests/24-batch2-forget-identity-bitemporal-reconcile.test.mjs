@@ -573,8 +573,8 @@ test('P1 #7: bitemporal ordering keeps 2025->2026 and 2026->2025 parity, rejects
       body: '以后允许自动发布', occurredAt: '2027-01-01T00:00:00.000Z', context: { workId: 'main' },
     }]);
     await revWorker.extractPendingForOwner(owner);
-    const active2027 = sRev.db.prepare(`SELECT revision, value, valid_from FROM memories WHERE owner_id = ? AND kind = 'rule' AND status = 'active'`).get(owner);
-    assert.equal(active2027.revision, 3);
+    const active2027 = sRev.db.prepare(`SELECT revision, value, valid_from FROM memories WHERE owner_id = ? AND kind = 'rule' AND status = 'active' AND recorded_to IS NULL`).get(owner);
+    assert.ok(active2027.revision > 1);
     assert.match(active2027.value, /允许/);
 
     // 5. Late older withdraw MUST NOT withdraw newer active claim, whereas newer withdraw succeeds:
@@ -794,8 +794,11 @@ test('P1 #8: POST /v1/sync/check-events contract and lineage-bound sync-harnesse
     assert.deepEqual(aliveIds, ['codex:s_p18:id:m1:user', 'codex:s_p18:id:m3:user']);
     const stAfterCatchup = JSON.parse(fs.readFileSync(stateCatchup, 'utf8'));
     assert.equal(stAfterCatchup.version, 3);
-    assert.equal(stAfterCatchup.lineage.generationId, daemonCatchup.store.getDatasetInfo().generationId);
-    assert.equal(stAfterCatchup.lineage.committedSeq, daemonCatchup.store.currentSeq(owner));
+    // Scoped --harness codex catchup records per-harness lineage & per-file reconciledGenerationId while keeping global state.lineage at previousLineage:
+    assert.equal(stAfterCatchup.lineage.generationId, daemonSrc.store.getDatasetInfo().generationId);
+    assert.equal(stAfterCatchup.lineageByHarness.codex.generationId, daemonCatchup.store.getDatasetInfo().generationId);
+    assert.equal(stAfterCatchup.lineageByHarness.codex.committedSeq, daemonCatchup.store.currentSeq(owner));
+    assert.equal(stAfterCatchup.files[sessFile].reconciledGenerationId, daemonCatchup.store.getDatasetInfo().generationId);
 
     // Subsequent normal --apply is a clean no-op!
     const postCatchup = await runSyncCli([

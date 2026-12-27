@@ -144,7 +144,7 @@ export function regenerateMemoryFromEvidenceInTx(
 
   if (matches.length === 0) {
     store.db.prepare(
-      `UPDATE memories SET status = 'withdrawn', value = '[deleted]', source_event_ids_json = '[]', metadata_json = NULL, extensions_json = NULL, critical_extensions_json = NULL, recorded_to = COALESCE(recorded_to, ?)
+      `UPDATE memories SET status = 'withdrawn', subject = '[deleted]', subject_key = 'deleted:' || memory_id, value = '[deleted]', source_event_ids_json = '[]', metadata_json = NULL, extensions_json = NULL, critical_extensions_json = NULL, recorded_to = COALESCE(recorded_to, ?)
        WHERE owner_id = ? AND memory_id = ? AND revision = ?`
     ).run(nowIso, ownerId, memoryId, revision);
     store.db.prepare('DELETE FROM memories_fts WHERE owner_id = ? AND memory_id = ? AND revision = ?')
@@ -251,7 +251,7 @@ export function importArchiveMemoriesWithClosureInTx(
     if (directBlocked || (needsClosure && remaining.length === 0)) {
       suppressedCount += 1;
       insMem.run(
-        memoryId, revision, ownerId, String(m.kind), String(m.subject_key), String(m.subject),
+        memoryId, revision, ownerId, String(m.kind), `deleted:${memoryId}`, '[deleted]',
         '[deleted]', String(m.applies_to), String(m.basis), 'withdrawn', String(m.generator_version),
         String(m.valid_from), (m.valid_to ?? null) as string | null, String(m.recorded_at),
         String(m.recorded_to ?? ctx.nowIso), Number(m.seq), '[]', String(m.artifact_ids_json),

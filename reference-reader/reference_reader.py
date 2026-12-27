@@ -610,6 +610,14 @@ def verify_bundle(archive_dir: Path) -> dict[str, Any]:
             errors.append(
                 f"Oblivion leak on forgotten claim {mid}@r{rev}: value must be '[deleted]'"
             )
+        if claim.get("subject") != "[deleted]":
+            errors.append(
+                f"Oblivion leak on forgotten claim {mid}@r{rev}: subject must be '[deleted]'"
+            )
+        if claim.get("subject_key") != f"deleted:{mid}":
+            errors.append(
+                f"Oblivion leak on forgotten claim {mid}@r{rev}: subject_key must be 'deleted:{mid}'"
+            )
         for field in (
             "metadata_json",
             "metadata",
@@ -622,6 +630,25 @@ def verify_bundle(archive_dir: Path) -> dict[str, Any]:
                 errors.append(
                     f"Oblivion leak on forgotten claim {mid}@r{rev}: field {field!r} must be null"
                 )
+
+    for cst in data["constraints.jsonl"]:
+        cid = cst.get("constraint_id", "<unknown>")
+        owner_id = str(cst.get("owner_id", ""))
+        src_eid = str(cst.get("source_event_id", ""))
+        cst_forgotten = (
+            (cst.get("status") == "withdrawn" and cst.get("summary") == "[deleted]")
+            or (owner_id, src_eid) in deleted_event_keys
+        )
+        if not cst_forgotten:
+            continue
+        if cst.get("summary") != "[deleted]":
+            errors.append(
+                f"Oblivion leak on forgotten constraint {cid}: summary must be '[deleted]'"
+            )
+        if cst.get("action_key") != "deleted":
+            errors.append(
+                f"Oblivion leak on forgotten constraint {cid}: action_key must be 'deleted'"
+            )
 
     id_map = build_identity_map(data["identities.jsonl"])
     for iid in sorted(id_map.keys()):

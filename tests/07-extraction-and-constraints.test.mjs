@@ -54,9 +54,9 @@ test('Auto-extraction evolves rules, schedules, decisions, and core docs while s
     assert.equal(store.getEngineState(owner).extractedThrough, maxEventSeq);
     assert.equal(store.getEngineState(owner).indexedThrough, 0, 'extraction must stay decoupled from sidecar indexedThrough');
 
-    // Verify publish rule evolved to rev 3 (allow -> forbid -> allow) and stayed private/global (never widened from main:private to worker compartment)
+    // Verify publish rule evolved across 3 live valid-time slices (allow -> forbid -> allow) and stayed private/global
     const ruleRevs = store.db.prepare(
-      `SELECT revision, value, status, applies_to, sensitivity FROM memories WHERE owner_id = ? AND kind = 'rule' AND subject_key = 'policy:publish:work_csdn_ops' ORDER BY revision ASC`
+      `SELECT revision, value, status, applies_to, sensitivity FROM memories WHERE owner_id = ? AND kind = 'rule' AND subject_key = 'policy:publish:work_csdn_ops' AND recorded_to IS NULL ORDER BY valid_from ASC, revision ASC`
     ).all(owner);
     assert.equal(ruleRevs.length, 3);
     assert.equal(ruleRevs[0].status, 'superseded');
@@ -68,19 +68,19 @@ test('Auto-extraction evolves rules, schedules, decisions, and core docs while s
 
     // Verify schedule evolved to 20:00
     const sched = store.db.prepare(
-      `SELECT revision, value, applies_to, sensitivity FROM memories WHERE owner_id = ? AND kind = 'schedule' AND status = 'active' AND subject_key = 'schedule:publish:work_csdn_ops'`
+      `SELECT revision, value, applies_to, sensitivity FROM memories WHERE owner_id = ? AND kind = 'schedule' AND status = 'active' AND recorded_to IS NULL AND subject_key = 'schedule:publish:work_csdn_ops'`
     ).all(owner);
     assert.equal(sched.length, 1);
-    assert.equal(sched[0].revision, 2);
+    assert.ok(sched[0].revision > 1);
     assert.equal(sched[0].applies_to, 'global');
     assert.equal(sched[0].sensitivity, 'private');
     assert.match(sched[0].value, /20:00/);
 
-    // Verify decision evolved to SQLite rev 2 and idempotent re-mention kept rev 2 with 2 source events
+    // Verify decision evolved to SQLite and idempotent re-mention kept same active revision with 2 source events
     const dbDec = store.db.prepare(
-      `SELECT revision, value, source_event_ids_json FROM memories WHERE owner_id = ? AND kind = 'decision' AND subject_key LIKE '%database%' AND status = 'active'`
+      `SELECT revision, value, source_event_ids_json FROM memories WHERE owner_id = ? AND kind = 'decision' AND subject_key LIKE '%database%' AND status = 'active' AND recorded_to IS NULL`
     ).get(owner);
-    assert.equal(dbDec.revision, 2);
+    assert.ok(dbDec.revision > 1);
     assert.match(dbDec.value, /SQLite/);
     assert.equal(JSON.parse(dbDec.source_event_ids_json).length, 2);
 

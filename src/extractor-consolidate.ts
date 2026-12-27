@@ -39,7 +39,7 @@ function findMatchingActiveMemory(
   cand: ExtractedMemoryCandidate
 ): MemoryRecord | null {
   const exact = store.db.prepare(
-    `SELECT * FROM memories WHERE owner_id = ? AND subject_key = ? AND applies_to = ? AND status = 'active' ORDER BY revision DESC LIMIT 1`
+    `SELECT * FROM memories WHERE owner_id = ? AND subject_key = ? AND applies_to = ? AND status = 'active' AND recorded_to IS NULL ORDER BY valid_from DESC, revision DESC LIMIT 1`
   ).get(ownerId, cand.subjectKey, cand.appliesTo) as Record<string, unknown> | undefined;
   if (exact) return mapMemoryRow(exact);
 
@@ -52,7 +52,7 @@ function findMatchingActiveMemory(
     const prefix = domainPrefixOf(cand.subjectKey);
     if (prefix) {
       const sameDomain = store.db.prepare(
-        `SELECT * FROM memories WHERE owner_id = ? AND kind = ? AND applies_to = ? AND subject_key LIKE ? AND status = 'active' ORDER BY seq DESC LIMIT 20`
+        `SELECT * FROM memories WHERE owner_id = ? AND kind = ? AND applies_to = ? AND subject_key LIKE ? AND status = 'active' AND recorded_to IS NULL ORDER BY seq DESC LIMIT 20`
       ).all(ownerId, cand.kind, cand.appliesTo, `${prefix}%`) as Array<Record<string, unknown>>;
       for (const r of sameDomain) {
         const m = mapMemoryRow(r);
@@ -67,7 +67,7 @@ function findMatchingActiveMemory(
     const tokens = extractTopicTokens(cand.value);
     const candTargetSuffix = cand.subjectKey.split(':').pop();
     const rules = store.db.prepare(
-      `SELECT * FROM memories WHERE owner_id = ? AND kind = 'rule' AND applies_to = ? AND status = 'active' ORDER BY seq DESC LIMIT 20`
+      `SELECT * FROM memories WHERE owner_id = ? AND kind = 'rule' AND applies_to = ? AND status = 'active' AND recorded_to IS NULL ORDER BY seq DESC LIMIT 20`
     ).all(ownerId, cand.appliesTo) as Array<Record<string, unknown>>;
     for (const r of rules) {
       const m = mapMemoryRow(r);

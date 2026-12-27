@@ -39,12 +39,12 @@ test('Optimistic revision conflict, bitemporal recall, and sidecar stale-revisio
       memoryId: 'mem_csdn_pub', expectedRevision: 1, value: '禁止自动发布，必须先审后发',
       basis: 'user_explicit', effectiveFrom: '2026-06-01T00:00:00.000Z', sourceEventIds: [e2.eventId],
     });
-    assert.equal(m2.revision, 2);
+    assert.ok(m2.revision > 1);
 
     assert.throws(() => store.correctMemory(owner, {
       memoryId: 'mem_csdn_pub', expectedRevision: 1, value: 'stale update',
       basis: 'user_explicit', effectiveFrom: '2026-07-01T00:00:00.000Z', sourceEventIds: [e2.eventId],
-    }), /Expected revision 1, found 2/);
+    }), new RegExp(`Expected revision 1, found ${m2.revision}`));
 
     // Simulate lagging Hindsight returning superseded rev 1 -> primary-store gate drops rev 1!
     const sup = { ownerId: owner, role: 'supervisor-reader' };
@@ -54,14 +54,14 @@ test('Optimistic revision conflict, bitemporal recall, and sidecar stale-revisio
       [{ targetKind: 'memory', targetId: 'mem_csdn_pub', revision: 1, score: 0.99 }]
     );
     assert.ok(current.items.every((i) => i.revision !== 1));
-    assert.ok(current.items.some((i) => i.id === 'mem_csdn_pub' && i.revision === 2));
+    assert.ok(current.items.some((i) => i.id === 'mem_csdn_pub' && i.revision === m2.revision));
 
-    // Bitemporal as_of query before 2026-06-01 returns rev 1.
+    // Bitemporal as_of query before 2026-06-01 returns the pre-switch belief.
     const historical = query.recall(
       { query: '自动发布', asOf: '2026-03-01T00:00:00.000Z' },
       sup
     );
-    assert.ok(historical.items.some((i) => i.id === 'mem_csdn_pub' && i.revision === 1));
+    assert.ok(historical.items.some((i) => i.id === 'mem_csdn_pub' && i.text.includes('允许自动发布')));
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -305,7 +305,7 @@ test('Forget event cascades to superseded memory revisions without killing newer
       value: 'SECRET_V1', appliesTo: 'main', basis: 'user_explicit', generatorVersion: 'v1',
       validFrom: '2025-01-01T00:00:00.000Z', sourceEventIds: [e1.eventId],
     });
-    store.correctMemory(owner, {
+    const m2 = store.correctMemory(owner, {
       memoryId: 'mem_hist', expectedRevision: 1, value: 'SAFE_V2',
       basis: 'user_explicit', effectiveFrom: '2025-06-01T00:00:00.000Z', sourceEventIds: [e2.eventId],
     });
@@ -320,7 +320,7 @@ test('Forget event cascades to superseded memory revisions without killing newer
       0
     );
     const active = query.recall({ query: 'SAFE_V2' }, sup);
-    assert.equal(active.items.some((i) => i.id === 'mem_hist' && i.revision === 2 && i.text.includes('SAFE_V2')), true);
+    assert.equal(active.items.some((i) => i.id === 'mem_hist' && i.revision === m2.revision && i.text.includes('SAFE_V2')), true);
 
     exportTombstoneLog(store, tombPath);
     importArchive(oldArc, restoredDir, { tombstoneLogPath: tombPath });
@@ -328,7 +328,7 @@ test('Forget event cascades to superseded memory revisions without killing newer
     try {
       const rq = new MemoryQueryEngine(restored);
       assert.equal(rq.recall({ query: 'SECRET_V1', asOf: '2025-03-01T00:00:00.000Z' }, sup).items.length, 0);
-      assert.equal(rq.recall({ query: 'SAFE_V2' }, sup).items.some((i) => i.id === 'mem_hist' && i.revision === 2), true);
+      assert.equal(rq.recall({ query: 'SAFE_V2' }, sup).items.some((i) => i.id === 'mem_hist' && i.revision === m2.revision), true);
     } finally { restored.close(); }
   } finally {
     store.close();

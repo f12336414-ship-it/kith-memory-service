@@ -18,6 +18,7 @@ import {
   readJsonl, readStrictTombstoneCheckpoint, readStrictTombstoneLog,
   validateArchiveJsonlExtensions, verifyTombstoneFreshness, writeJsonl,
 } from './archive-helpers.js';
+import { scrubForgottenArchiveRowsInSnap } from './archive-scrub.js';
 import { bumpDatasetEpoch, getDatasetInfo } from './dataset-lineage.js';
 import { isDirectiveEvent } from './directives.js';
 import { buildTombstoneLookup, isArchivedEventTombstoned } from './event-identity.js';
@@ -65,6 +66,7 @@ export async function exportArchive(store: MemoryCoreStore, outDir: string): Pro
       const gaps = snap.prepare(`SELECT * FROM pending_relations WHERE status != 'resolved' ORDER BY id ASC`).all() as Array<Record<string, unknown>>;
 
       assertNoForgetLeaks(events, memories, artifacts, tombstones);
+      scrubForgottenArchiveRowsInSnap(snap, events, memories, constraints, tombstones);
       const eventArtifactIds = collectEventArtifactIds(snap);
       const rowMeta = { datasetId: dsInfo.datasetId, epoch: dsInfo.epoch };
       const identities = [
@@ -260,10 +262,10 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
       );
       suppressedTombstones += memClosure.suppressedCount;
       for (const cst of readJsonl<Record<string, unknown>>(path.join(resolved, 'constraints.jsonl'))) {
-        const blocked = deletedEventIds.has(String(cst.source_event_id)) || tombstonedEventKeys.has(`${cst.owner_id}|${cst.source_event_id}`);
+        const blocked = deletedEventIds.has(String(cst.source_event_id)) || tombstonedEventKeys.has(`${cst.owner_id}|${cst.source_event_id}`) || (cst.status === 'withdrawn' && cst.summary === '[deleted]');
         const polarity = cst.polarity === 'allow' ? 'allow' : 'forbid';
         store.db.prepare('INSERT OR REPLACE INTO constraints (constraint_id, owner_id, source_event_id, origin_work_id, applies_to, action_key, action_category, polarity, enforcement, excluded_scopes_json, summary, status, version, seq, occurred_at, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(String(cst.constraint_id), String(cst.owner_id), String(cst.source_event_id), (cst.origin_work_id ?? null) as string | null, String(cst.applies_to), String(cst.action_key), String(cst.action_category ?? 'general'), polarity, String(cst.enforcement ?? (polarity === 'allow' ? 'allow' : 'forbid')), String(cst.excluded_scopes_json ?? '[]'), blocked ? '[deleted]' : String(cst.summary), blocked ? 'withdrawn' : String(cst.status), Number(cst.version), Number(cst.seq), String(cst.occurred_at), String(cst.recorded_at));
+          .run(String(cst.constraint_id), String(cst.owner_id), String(cst.source_event_id), (cst.origin_work_id ?? null) as string | null, String(cst.applies_to), blocked ? 'deleted' : String(cst.action_key), String(cst.action_category ?? 'general'), polarity, String(cst.enforcement ?? (polarity === 'allow' ? 'allow' : 'forbid')), String(cst.excluded_scopes_json ?? '[]'), blocked ? '[deleted]' : String(cst.summary), blocked ? 'withdrawn' : String(cst.status), Number(cst.version), Number(cst.seq), String(cst.occurred_at), String(cst.recorded_at));
       }
       for (const r of readJsonl<Record<string, unknown>>(path.join(resolved, 'relations.jsonl'))) {
         const rOwner = String(r.owner_id);

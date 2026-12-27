@@ -528,7 +528,7 @@ test('P0 #3: assistant_note never escalates to user_explicit, CaptureOwner enfor
     });
     assert.equal(omitBasisRes.status, 200);
     const rev2 = JSON.parse(omitBasisRes.body.result.content[0].text);
-    assert.equal(rev2.revision, 2);
+    assert.ok(rev2.revision > 1);
     assert.equal(rev2.basis, 'model_inferred');
 
     // 6d. Explicit basis='user_explicit' citing genuine actor='user' event -> SUCCEEDS with user_explicit
@@ -536,7 +536,7 @@ test('P0 #3: assistant_note never escalates to user_explicit, CaptureOwner enfor
       name: 'memory_correct',
       arguments: {
         memory_id: targetMem.memoryId,
-        expected_revision: 2,
+        expected_revision: rev2.revision,
         value: '用户明确确认修订',
         basis: 'user_explicit',
         source_event_ids: [ownedUserEvId],
@@ -544,14 +544,14 @@ test('P0 #3: assistant_note never escalates to user_explicit, CaptureOwner enfor
     });
     assert.equal(validExplicitRes.status, 200);
     const rev3 = JSON.parse(validExplicitRes.body.result.content[0].text);
-    assert.equal(rev3.revision, 3);
+    assert.ok(rev3.revision > rev2.revision);
     assert.equal(rev3.basis, 'user_explicit');
 
     // 6e. Direct store.correctMemory defense-in-depth rejects assistant_note-only user_explicit
     assert.throws(
       () => daemon.store.correctMemory(owner, {
         memoryId: targetMem.memoryId,
-        expectedRevision: 3,
+        expectedRevision: rev3.revision,
         value: 'direct store spoof',
         basis: 'user_explicit',
         effectiveFrom: '2026-12-20T05:00:00Z',

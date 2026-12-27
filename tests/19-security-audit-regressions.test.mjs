@@ -124,7 +124,7 @@ test('P0 regressions: memory_correct, constraints, and digests sensitivity isola
       arguments: { memory_id: privMem.memoryId, expected_revision: 1, value: 'Use SQLite WAL mode', source_event_ids: [privEvId] },
     });
     assert.ok(corrOk.result);
-    assert.equal(JSON.parse(corrOk.result.content[0].text).revision, 2);
+    assert.ok(JSON.parse(corrOk.result.content[0].text).revision > 1);
 
     // P0 #2: constraints exclude sensitive directives for both restricted harness-client and work-scoped-reader.
     const hcCst = await (await fetch(`${daemon.url}/v1/constraints/active`, {

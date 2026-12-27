@@ -77,9 +77,9 @@ test('P0 #1: forgetSource orders remove_memory before remove_event and verifyRem
     });
     await worker.tick();
     assert.ok(docs.has(`memory:${m1.memoryId}:r1`));
-    assert.ok(docs.has(`memory:${m2.memoryId}:r2`));
+    assert.ok(docs.has(`memory:${m2.memoryId}:r${m2.revision}`));
 
-    // Forget e2 -> revokes r2 only; surviving r1 and e1 must NOT trigger false quarantine.
+    // Forget e2 -> revokes m2 only; surviving r1 and e1 must NOT trigger false quarantine.
     store.forgetSource(owner, { targetKind: 'event', targetId: e2.eventId, operationId: 'op_fg_e2' });
     const queuedActions = store.db.prepare(`SELECT action FROM jobs WHERE owner_id = ? AND state = 'pending' ORDER BY rowid ASC`).all(owner).map((r) => r.action);
     assert.deepEqual(queuedActions, ['remove_memory', 'remove_event']);
@@ -88,14 +88,14 @@ test('P0 #1: forgetSource orders remove_memory before remove_event and verifyRem
     assert.deepEqual(tick.quarantinedOwners, []);
     assert.equal(store.getEngineState(owner).engineStatus, 'ok');
     assert.equal(docs.has(`event:${e2.eventId}`), false);
-    assert.equal(docs.has(`memory:${m2.memoryId}:r2`), false);
+    assert.equal(docs.has(`memory:${m2.memoryId}:r${m2.revision}`), false);
     assert.equal(docs.has(`memory:${m1.memoryId}:r1`), true);
     assert.equal(docs.has(`event:${e1.eventId}`), true);
 
-    // Direct verifyRemoval on r2 ignores surviving r1, yet flags an actual residual r2 doc.
-    assert.equal((await adapter.verifyRemoval(owner, 'memory', m1.memoryId, 2)).clean, true);
-    docs.set(`memory:${m1.memoryId}:r2`, { document_id: `memory:${m1.memoryId}:r2`, content: 'leaked', metadata: { target_id: m1.memoryId, revision: '2' } });
-    assert.equal((await adapter.verifyRemoval(owner, 'memory', m1.memoryId, 2)).clean, false);
+    // Direct verifyRemoval on m2.revision ignores surviving r1, yet flags an actual residual doc.
+    assert.equal((await adapter.verifyRemoval(owner, 'memory', m1.memoryId, m2.revision)).clean, true);
+    docs.set(`memory:${m1.memoryId}:r${m2.revision}`, { document_id: `memory:${m1.memoryId}:r${m2.revision}`, content: 'leaked', metadata: { target_id: m1.memoryId, revision: String(m2.revision) } });
+    assert.equal((await adapter.verifyRemoval(owner, 'memory', m1.memoryId, m2.revision)).clean, false);
 
     // Worker defers remove_event without burning attempts when a sibling remove_memory job is still pending/failed.
     const [e3] = store.appendEvents(owner, 'kith', [

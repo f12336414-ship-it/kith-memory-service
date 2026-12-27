@@ -261,7 +261,10 @@ export class MemoryCoreStore {
   getMemoryById(ownerId: string, memoryId: string, revision?: number): MemoryRecord | null {
     const row = revision !== undefined
       ? this.db.prepare('SELECT * FROM memories WHERE owner_id = ? AND memory_id = ? AND revision = ?').get(ownerId, memoryId, revision)
-      : this.db.prepare(`SELECT * FROM memories WHERE owner_id = ? AND memory_id = ? ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, valid_from DESC, revision DESC LIMIT 1`).get(ownerId, memoryId);
+      : this.db.prepare(
+        `SELECT * FROM memories WHERE owner_id = ? AND memory_id = ?
+         ORDER BY (CASE WHEN status = 'active' AND recorded_to IS NULL THEN 0 WHEN recorded_to IS NULL THEN 1 ELSE 2 END) ASC, valid_from DESC, revision DESC LIMIT 1`
+      ).get(ownerId, memoryId);
     return row ? mapMemoryRow(row as Record<string, unknown>) : null;
   }
 }
