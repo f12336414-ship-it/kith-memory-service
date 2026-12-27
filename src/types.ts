@@ -190,6 +190,7 @@ export interface RecallRequest {
   knownAt?: string;
   occurredFrom?: string;
   occurredTo?: string;
+  preferTaskEvents?: boolean;
   limit?: number;
   maxChars?: number;
   includePlaybookHistory?: boolean;

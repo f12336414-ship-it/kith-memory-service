@@ -74,6 +74,7 @@ export function buildMcpTools(opts: {
         properties: {
           query: { type: 'string' }, work_hint: { type: 'string' }, as_of: { type: 'string' },
           known_at: { type: 'string' }, occurred_from: { type: 'string' }, occurred_to: { type: 'string' },
+          prefer_task_events: { type: 'boolean' },
           limit: { type: 'number' }, max_chars: { type: 'number' },
           include_playbook_history: { type: 'boolean' }, sidecar_budget_ms: { type: 'number' },
         },
@@ -88,6 +89,7 @@ export function buildMcpTools(opts: {
           knownAt: optString(args, 'known_at'),
           occurredFrom,
           occurredTo,
+          preferTaskEvents: optBool(args, 'prefer_task_events') === true,
           limit: optNumber(args, 'limit'),
           maxChars: optNumber(args, 'max_chars'),
           includePlaybookHistory: optBool(args, 'include_playbook_history') === true,

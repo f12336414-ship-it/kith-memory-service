@@ -207,12 +207,15 @@ export function constraintConflictsWithStatement(
   constraint: ConstraintRecord,
   scope: string | undefined | null,
   seq: number,
-  text: string
+  text: string,
+  statementTargets?: readonly string[]
 ): boolean {
   if (constraint.polarity !== 'forbid' || constraint.seq <= seq) return false;
   const effScope = scope ?? 'global';
   if (constraint.appliesTo === 'global' && constraint.excludedScopes.includes(effScope)) return false;
-  if (!scopesCompatible(constraint.appliesTo, effScope)) return false;
+  const scopeHit = scopesCompatible(constraint.appliesTo, effScope)
+    || Boolean((effScope === 'main' || effScope === 'global') && statementTargets?.includes(constraint.appliesTo));
+  if (!scopeHit) return false;
   if (!isPermissiveStatement(text)) return false;
   if (constraint.actionCategory !== 'general' && classifyActionCategory(text) === constraint.actionCategory) return true;
   return hasTopicOverlap(extractTopicTokens(constraint.summary), extractTopicTokens(text));
@@ -223,11 +226,12 @@ export function matchForbidConstraints(
   scope: string | undefined | null,
   seq: number,
   text: string,
-  triggeredIds?: Set<string>
+  triggeredIds?: Set<string>,
+  statementTargets?: readonly string[]
 ): boolean {
   let hit = false;
   for (const c of forbidConstraints) {
-    if (constraintConflictsWithStatement(c, scope, seq, text)) {
+    if (constraintConflictsWithStatement(c, scope, seq, text, statementTargets)) {
       triggeredIds?.add(c.constraintId);
       hit = true;
     }

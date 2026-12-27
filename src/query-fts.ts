@@ -11,7 +11,10 @@ import {
   buildSensitivityClause,
   LATEST_AT_KNOWN_AT_SQL,
   matchesEventTemporal,
+  normalizeIsoUtc,
+  parseIsoMs,
   searchAuthorizedWindowEvents,
+  SQL_TS,
 } from './query-temporal.js';
 import { EVENT_CONTEXT_COLS } from './row-mappers.js';
 import { normalizeCompartment } from './sensitivity.js';
@@ -48,15 +51,24 @@ export function isNewerMemoryRevision(cand: MemoryRecord, prev: MemoryRecord): b
 export function matchesMemoryTemporal(m: MemoryRecord, req: RecallRequest): boolean {
   if (m.status === 'quarantined') return false;
   if (m.status === 'withdrawn' && m.value === '[deleted]') return false;
-  if (req.occurredFrom && m.validFrom < req.occurredFrom) return false;
-  if (req.occurredTo && m.validFrom > req.occurredTo) return false;
-  if (req.asOf) {
-    if (!(m.validFrom <= req.asOf && (!m.validTo || m.validTo > req.asOf))) return false;
-    if (req.knownAt) return m.recordedAt <= req.knownAt && (!m.recordedTo || m.recordedTo > req.knownAt);
+  const vf = parseIsoMs(m.validFrom), vt = parseIsoMs(m.validTo);
+  const ra = parseIsoMs(m.recordedAt), rt = parseIsoMs(m.recordedTo);
+  const from = parseIsoMs(req.occurredFrom), to = parseIsoMs(req.occurredTo);
+  const asOf = parseIsoMs(req.asOf), knownAt = parseIsoMs(req.knownAt);
+  if (from !== null && (vf === null ? m.validFrom < req.occurredFrom! : vf < from)) return false;
+  if (to !== null && (vf === null ? m.validFrom > req.occurredTo! : vf > to)) return false;
+  if (asOf !== null) {
+    if (vf === null ? m.validFrom > req.asOf! : vf > asOf) return false;
+    if (m.validTo && (vt === null ? m.validTo <= req.asOf! : vt <= asOf)) return false;
+    if (knownAt !== null) {
+      if (ra === null ? m.recordedAt > req.knownAt! : ra > knownAt) return false;
+      return !m.recordedTo || (rt === null ? m.recordedTo > req.knownAt! : rt > knownAt);
+    }
     return m.recordedTo === null && m.status !== 'withdrawn';
   }
-  if (req.knownAt) {
-    return m.recordedAt <= req.knownAt && (!m.recordedTo || m.recordedTo > req.knownAt);
+  if (knownAt !== null) {
+    if (ra === null ? m.recordedAt > req.knownAt! : ra > knownAt) return false;
+    return !m.recordedTo || (rt === null ? m.recordedTo > req.knownAt! : rt > knownAt);
   }
   return m.status === 'active' && m.recordedTo === null;
 }
@@ -78,20 +90,23 @@ export function searchAuthorizedFtsMemories(
   const clauses: string[] = ['memories_fts MATCH ?', 'm.owner_id = ?', "m.status != 'quarantined'"];
   const baseParams: Array<string | number> = [matchExpr, ownerId];
 
-  if (req.occurredFrom) { clauses.push('m.valid_from >= ?'); baseParams.push(req.occurredFrom); }
-  if (req.occurredTo) { clauses.push('m.valid_from <= ?'); baseParams.push(req.occurredTo); }
+  if (req.occurredFrom) { clauses.push(`${SQL_TS('m.valid_from')} >= ?`); baseParams.push(normalizeIsoUtc(req.occurredFrom)!); }
+  if (req.occurredTo) { clauses.push(`${SQL_TS('m.valid_from')} <= ?`); baseParams.push(normalizeIsoUtc(req.occurredTo)!); }
   if (req.asOf) {
-    clauses.push('m.valid_from <= ?', '(m.valid_to IS NULL OR m.valid_to > ?)');
-    baseParams.push(req.asOf, req.asOf);
+    const a = normalizeIsoUtc(req.asOf)!;
+    clauses.push(`${SQL_TS('m.valid_from')} <= ?`, `(m.valid_to IS NULL OR ${SQL_TS('m.valid_to')} > ?)`);
+    baseParams.push(a, a);
     if (req.knownAt) {
-      clauses.push('m.recorded_at <= ?', '(m.recorded_to IS NULL OR m.recorded_to > ?)', "NOT (m.status = 'withdrawn' AND m.value = '[deleted]')");
-      baseParams.push(req.knownAt, req.knownAt);
+      const k = normalizeIsoUtc(req.knownAt)!;
+      clauses.push(`${SQL_TS('m.recorded_at')} <= ?`, `(m.recorded_to IS NULL OR ${SQL_TS('m.recorded_to')} > ?)`, "NOT (m.status = 'withdrawn' AND m.value = '[deleted]')");
+      baseParams.push(k, k);
     } else {
       clauses.push("m.status != 'withdrawn'", 'm.recorded_to IS NULL');
     }
   } else if (req.knownAt) {
-    clauses.push('m.recorded_at <= ?', '(m.recorded_to IS NULL OR m.recorded_to > ?)', "NOT (m.status = 'withdrawn' AND m.value = '[deleted]')", LATEST_AT_KNOWN_AT_SQL);
-    baseParams.push(req.knownAt, req.knownAt, req.knownAt, req.knownAt);
+    const k = normalizeIsoUtc(req.knownAt)!;
+    clauses.push(`${SQL_TS('m.recorded_at')} <= ?`, `(m.recorded_to IS NULL OR ${SQL_TS('m.recorded_to')} > ?)`, "NOT (m.status = 'withdrawn' AND m.value = '[deleted]')", LATEST_AT_KNOWN_AT_SQL);
+    baseParams.push(k, k, k, k);
   } else {
     clauses.push("m.status = 'active'", 'm.recorded_to IS NULL');
   }
@@ -158,16 +173,10 @@ export function searchAuthorizedFtsEvents(
   if (!allowPlaybooks) {
     clauses.push("e.kind NOT LIKE 'playbook\\_%' ESCAPE '\\'", "e.kind NOT LIKE 'playbook.%'");
   }
-  if (req.occurredFrom) { clauses.push('e.occurred_at >= ?'); baseParams.push(req.occurredFrom); }
-  if (req.occurredTo) { clauses.push('e.occurred_at <= ?'); baseParams.push(req.occurredTo); }
-  if (req.asOf) {
-    clauses.push('e.occurred_at <= ?');
-    baseParams.push(req.asOf);
-  }
-  if (req.knownAt) {
-    clauses.push('e.recorded_at <= ?');
-    baseParams.push(req.knownAt);
-  }
+  if (req.occurredFrom) { clauses.push(`${SQL_TS('e.occurred_at')} >= ?`); baseParams.push(normalizeIsoUtc(req.occurredFrom)!); }
+  if (req.occurredTo) { clauses.push(`${SQL_TS('e.occurred_at')} <= ?`); baseParams.push(normalizeIsoUtc(req.occurredTo)!); }
+  if (req.asOf) { clauses.push(`${SQL_TS('e.occurred_at')} <= ?`); baseParams.push(normalizeIsoUtc(req.asOf)!); }
+  if (req.knownAt) { clauses.push(`${SQL_TS('e.recorded_at')} <= ?`); baseParams.push(normalizeIsoUtc(req.knownAt)!); }
   const scope = buildEventScopeClause(auth, workHint);
   const sens = buildSensitivityClause(auth, 'e.sensitivity');
   const sql = `SELECT e.*, ${EVENT_CONTEXT_COLS}
@@ -208,15 +217,15 @@ export function collectUnextractedTailFromStore(
   committedSeq: number,
   auth: AuthContext,
   workHint?: string,
-  temporal?: { asOf?: string; knownAt?: string; occurredFrom?: string; occurredTo?: string }
+  temporal?: { asOf?: string; knownAt?: string; occurredFrom?: string; occurredTo?: string; preferTaskEvents?: boolean }
 ): { recentUnextractedEvents: RecallItem[]; activeDirectives: EventRecord[] } {
   const recentUnextractedEvents: RecallItem[] = [];
   const activeDirectives: EventRecord[] = [];
   if (committedSeq <= extractedThrough || auth.restrictedNoPrivate) return { recentUnextractedEvents, activeDirectives };
   const tempClauses: string[] = [];
   const tempParams: string[] = [];
-  if (temporal?.asOf) { tempClauses.push('e.occurred_at <= ?'); tempParams.push(temporal.asOf); }
-  if (temporal?.knownAt) { tempClauses.push('e.recorded_at <= ?'); tempParams.push(temporal.knownAt); }
+  if (temporal?.asOf) { tempClauses.push(`${SQL_TS('e.occurred_at')} <= ?`); tempParams.push(normalizeIsoUtc(temporal.asOf)!); }
+  if (temporal?.knownAt) { tempClauses.push(`${SQL_TS('e.recorded_at')} <= ?`); tempParams.push(normalizeIsoUtc(temporal.knownAt)!); }
   const sens = buildSensitivityClause(auth, 'e.sensitivity');
   const tempSql = tempClauses.length > 0 ? ` AND ${tempClauses.join(' AND ')}` : '';
   const baseSql = `SELECT e.*, ${EVENT_CONTEXT_COLS} FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id WHERE e.owner_id = ? AND e.seq > ? AND e.deleted_at IS NULL AND e.body IS NOT NULL${tempSql} ${sens.sql}`;
@@ -233,10 +242,11 @@ export function collectUnextractedTailFromStore(
     activeDirectives.push(ev);
     if (recentUnextractedEvents.length < 16) recentUnextractedEvents.push(eventToItem(ev, 'unextracted_recency'));
   }
+  if (temporal?.preferTaskEvents) return { recentUnextractedEvents, activeDirectives };
   const winClauses: string[] = [];
   const winParams: string[] = [];
-  if (temporal?.occurredFrom) { winClauses.push('e.occurred_at >= ?'); winParams.push(temporal.occurredFrom); }
-  if (temporal?.occurredTo) { winClauses.push('e.occurred_at <= ?'); winParams.push(temporal.occurredTo); }
+  if (temporal?.occurredFrom) { winClauses.push(`${SQL_TS('e.occurred_at')} >= ?`); winParams.push(normalizeIsoUtc(temporal.occurredFrom)!); }
+  if (temporal?.occurredTo) { winClauses.push(`${SQL_TS('e.occurred_at')} <= ?`); winParams.push(normalizeIsoUtc(temporal.occurredTo)!); }
   const winSql = winClauses.length > 0 ? ` AND ${winClauses.join(' AND ')}` : '';
   const chatRows = store.db.prepare(`${baseSql} AND e.is_directive = 0 AND e.kind IN ('user_message', 'chat.user')${winSql} ORDER BY e.seq DESC LIMIT 8`).all(ownerId, extractedThrough, ...tempParams, ...sens.params, ...winParams) as Array<Record<string, unknown>>;
   let chatAdded = 0;

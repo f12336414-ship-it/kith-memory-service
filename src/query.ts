@@ -1,24 +1,19 @@
-import { constraintRelevantToRecall, listApplicableActiveConstraints, matchForbidConstraints } from './constraints.js';
+import { constraintRelevantToRecall, listApplicableActiveConstraints, matchForbidConstraints, resolveDirectiveTargets } from './constraints.js';
 import { directiveConflictsWithMemory, extractTopicTokens, hasTopicOverlap, isPermissiveStatement, isRestrictiveDirective, scopesCompatible } from './directives.js';
 import { collectUnextractedTailFromStore, isNewerMemoryRevision, matchesMemoryTemporal, searchFtsWithFallback } from './query-fts.js';
-import { filterHistoricalSourceEventIds, isLatestMemoryAtKnownAt, matchesEventTemporal } from './query-temporal.js';
+import { filterHistoricalSourceEventIds, isLatestMemoryAtKnownAt, matchesEventTemporal, normalizeIsoUtc, SQL_TS, taskEventPriority } from './query-temporal.js';
 import { canReadArtifact, canReadEventRecord, canReadMemoryRecord, canUseSidecarReflect, sameCompartmentOrGlobal } from './query-access.js';
 import {
-  applyBudget,
-  clampSidecarBudgetMs, computeTimelineFilterHash, constraintToItem, decodeTimelineCursor, dedupRecallItems,
-  DEFAULT_REFLECT_SIDECAR_BUDGET_MS, effectiveMemorySeq, encodeTimelineCursor,
-  eventToItem, isPlaybookKind, lifecycleStatusForKind, memoryToItem, passesSidecarGate,
-  type ReflectRequest, type ReflectResponse, runSidecarWithBudget,
-  sidecarRankScore, synthesizeLocalReflection, traceProvenanceFromStore,
+  applyBudget, clampSidecarBudgetMs, computeTimelineFilterHash, constraintToItem, decodeTimelineCursor,
+  dedupRecallItems, DEFAULT_REFLECT_SIDECAR_BUDGET_MS, effectiveMemorySeq, encodeTimelineCursor, eventToItem,
+  isPlaybookKind, lifecycleStatusForKind, memoryToItem, passesSidecarGate, type ReflectRequest,
+  type ReflectResponse, runSidecarWithBudget, sidecarRankScore, synthesizeLocalReflection, traceProvenanceFromStore,
 } from './query-helpers.js';
 import { EVENT_CONTEXT_COLS } from './row-mappers.js';
 import type { SidecarCallStatus, SidecarEngineAdapter, SidecarTelemetryTracker } from './sidecar.js';
 import { mapEventRow, type MemoryCoreStore } from './store.js';
-import {
-  type AuthContext, type EntityKind, type EventRecord, MemoryError,
-  type MemoryRecord, type RecallItem, type RecallRequest, type RecallResponse,
-  type SidecarCandidate, type SourceRequest, type TimelineRequest,
-} from './types.js';
+import type { AuthContext, EntityKind, EventRecord, MemoryRecord, RecallItem, RecallRequest, RecallResponse, SidecarCandidate, SourceRequest, TimelineRequest } from './types.js';
+import { MemoryError } from './types.js';
 
 export type { ReflectRequest, ReflectResponse } from './query-helpers.js';
 
@@ -41,16 +36,9 @@ export class MemoryQueryEngine {
     const sidecarFailed = opts?.sidecarFailed === true || opts?.sidecarStatus === 'timeout' || opts?.sidecarStatus === 'error';
     const degraded = state.engineStatus === 'offline' || state.engineStatus === 'quarantined' || !tailScanned || sidecarFailed;
     const engineStatus = indexLagSeq > 0 && state.engineStatus === 'ok' ? 'lagging' : state.engineStatus;
-    const sidecarMeta = {
-      ...(opts?.sidecarStatus !== undefined ? { sidecarStatus: opts.sidecarStatus } : {}),
-      ...(opts?.sidecarLatencyMs !== undefined ? { sidecarLatencyMs: opts.sidecarLatencyMs } : {}),
-    };
+    const sidecarMeta = { ...(opts?.sidecarStatus !== undefined ? { sidecarStatus: opts.sidecarStatus } : {}), ...(opts?.sidecarLatencyMs !== undefined ? { sidecarLatencyMs: opts.sidecarLatencyMs } : {}) };
     if (auth.restrictedNoPrivate) {
-      return {
-        items: [], activeConstraints: [], recentUnextractedEvents: [], suppressedStaleMemoryIds: [],
-        committedSeq, indexedThrough: state.indexedThrough, extractedThrough: state.extractedThrough,
-        indexLagSeq, tailScanned: true, engineStatus, degraded, ...sidecarMeta,
-      };
+      return { items: [], activeConstraints: [], recentUnextractedEvents: [], suppressedStaleMemoryIds: [], committedSeq, indexedThrough: state.indexedThrough, extractedThrough: state.extractedThrough, indexLagSeq, tailScanned: true, engineStatus, degraded, ...sidecarMeta };
     }
 
     const workHint = req.workHint?.trim() || undefined;
@@ -93,13 +81,19 @@ export class MemoryQueryEngine {
     const activeConstraints = listApplicableActiveConstraints(this.store, ownerId, auth, workHint);
     const forbidConstraints = activeConstraints.filter((c) => c.polarity === 'forbid');
     const triggeredConstraintIds = new Set<string>();
-    const { recentUnextractedEvents: rawUnextracted, activeDirectives } = collectUnextractedTailFromStore(this.store, ownerId, state.extractedThrough, committedSeq, auth, workHint, { asOf: req.asOf, knownAt: req.knownAt, occurredFrom: req.occurredFrom, occurredTo: req.occurredTo });
+    const { recentUnextractedEvents: rawUnextracted, activeDirectives } = collectUnextractedTailFromStore(this.store, ownerId, state.extractedThrough, committedSeq, auth, workHint, { asOf: req.asOf, knownAt: req.knownAt, occurredFrom: req.occurredFrom, occurredTo: req.occurredTo, preferTaskEvents: req.preferTaskEvents });
     const isSuppressedEvent = (ev: EventRecord, recordTrigger: boolean): boolean => {
       if (!ev.body || !isPermissiveStatement(ev.body)) return false;
       const evScope = ev.context?.workId ?? 'global';
-      if (matchForbidConstraints(forbidConstraints, evScope, ev.seq, ev.body, recordTrigger ? triggeredConstraintIds : undefined)) return true;
+      const stmtTargets = resolveDirectiveTargets(this.store.db, ownerId, evScope, ev.body).targets;
+      if (matchForbidConstraints(forbidConstraints, evScope, ev.seq, ev.body, recordTrigger ? triggeredConstraintIds : undefined, stmtTargets)) return true;
       const evTokens = extractTopicTokens(ev.body);
-      return activeDirectives.some((d) => d.seq > ev.seq && scopesCompatible(d.context?.workId, evScope) && isRestrictiveDirective(d.body ?? '') && hasTopicOverlap(extractTopicTokens(d.body ?? ''), evTokens));
+      return activeDirectives.some((d) => {
+        if (d.seq <= ev.seq || !isRestrictiveDirective(d.body ?? '')) return false;
+        const dTargets = resolveDirectiveTargets(this.store.db, ownerId, d.context?.workId, d.body ?? '').targets;
+        const scopeMatch = scopesCompatible(d.context?.workId, evScope) || dTargets.some((t) => stmtTargets.includes(t));
+        return scopeMatch && hasTopicOverlap(extractTopicTokens(d.body ?? ''), evTokens);
+      });
     };
     const isHistorical = Boolean(req.asOf || req.knownAt);
     const recentUnextractedEvents = isHistorical ? rawUnextracted : rawUnextracted.filter((it) => {
@@ -122,8 +116,14 @@ export class MemoryQueryEngine {
       if (entry.memory && !isHistorical) {
         const memText = `${entry.memory.subject} ${entry.memory.value}`;
         const memSeq = effectiveMemorySeq(this.store, ownerId, entry.memory);
-        const hitConstraint = matchForbidConstraints(forbidConstraints, entry.memory.appliesTo, memSeq, memText, triggeredConstraintIds);
-        const hitDirective = activeDirectives.some((d) => directiveConflictsWithMemory(d.body ?? '', d.context?.workId, d.seq, { ...entry.memory!, seq: memSeq }));
+        const memTargets = resolveDirectiveTargets(this.store.db, ownerId, entry.memory.appliesTo, memText).targets;
+        const hitConstraint = matchForbidConstraints(forbidConstraints, entry.memory.appliesTo, memSeq, memText, triggeredConstraintIds, memTargets);
+        const hitDirective = activeDirectives.some((d) => {
+          if (directiveConflictsWithMemory(d.body ?? '', d.context?.workId, d.seq, { ...entry.memory!, seq: memSeq })) return true;
+          if (d.seq <= memSeq || !isRestrictiveDirective(d.body ?? '') || !isPermissiveStatement(memText)) return false;
+          const dTargets = resolveDirectiveTargets(this.store.db, ownerId, d.context?.workId, d.body ?? '').targets;
+          return dTargets.some((t) => memTargets.includes(t)) && hasTopicOverlap(extractTopicTokens(d.body ?? ''), extractTopicTokens(memText));
+        });
         if (hitConstraint || hitDirective) { suppressedStaleMemoryIds.push(entry.memory.memoryId); continue; }
       }
       if (entry.event && !isHistorical && isSuppressedEvent(entry.event, true)) {
@@ -133,14 +133,14 @@ export class MemoryQueryEngine {
       filteredItems.push(entry.item);
     }
 
-    const budgeted = applyBudget(dedupRecallItems(filteredItems), limit, maxChars);
+    const ordered = req.preferTaskEvents ? [...filteredItems].sort((a, b) => taskEventPriority(a) - taskEventPriority(b)) : filteredItems;
+    const budgeted = applyBudget(dedupRecallItems(ordered), limit, maxChars);
     const items = filterHistoricalSourceEventIds(this.store, ownerId, budgeted, req);
     const relevantConstraints = req.query.trim() === ''
       ? forbidConstraints
       : forbidConstraints.filter((c) => constraintRelevantToRecall(c, req.query, triggeredConstraintIds, items));
     return {
-      items,
-      activeConstraints: relevantConstraints.map(constraintToItem),
+      items, activeConstraints: relevantConstraints.map(constraintToItem),
       recentUnextractedEvents, suppressedStaleMemoryIds,
       committedSeq, indexedThrough: state.indexedThrough, extractedThrough: state.extractedThrough,
       indexLagSeq, tailScanned, engineStatus, degraded, ...sidecarMeta,
@@ -177,10 +177,7 @@ export class MemoryQueryEngine {
       if (r.ok && r.value) sidecarCandidates = r.value;
       else sidecarFailed = true;
     }
-    const recalled = this.recall({
-      query: req.query, workHint: req.workHint, asOf: req.asOf, knownAt: req.knownAt,
-      limit, maxChars, includePlaybookHistory: req.includePlaybookHistory,
-    }, auth, sidecarCandidates, { sidecarFailed, sidecarStatus, sidecarLatencyMs });
+    const recalled = this.recall({ query: req.query, workHint: req.workHint, asOf: req.asOf, knownAt: req.knownAt, limit, maxChars, includePlaybookHistory: req.includePlaybookHistory }, auth, sidecarCandidates, { sidecarFailed, sidecarStatus, sidecarLatencyMs });
     const allowedIds = new Set<string>([...recalled.items.map((i) => i.id), ...recalled.recentUnextractedEvents.map((i) => i.id)]);
     let summary = synthesizeLocalReflection(recalled.items, recalled.recentUnextractedEvents, maxChars);
     let degraded = recalled.degraded;
@@ -211,24 +208,22 @@ export class MemoryQueryEngine {
     const snapshotSeq = parsedCursor ? parsedCursor.snapshotSeq : this.store.currentSeq(auth.ownerId);
     const events: EventRecord[] = [];
     const batchSize = Math.max(limit * 2, 50);
-    let anchorAt = parsedCursor?.occurredAt ?? null;
+    const fromNorm = normalizeIsoUtc(req.fromIso) ?? null, toNorm = normalizeIsoUtc(req.toIso) ?? null;
+    const anchorNorm = normalizeIsoUtc(parsedCursor?.occurredAt) ?? null;
+    let anchorAt = anchorNorm;
     let anchorId = parsedCursor?.eventId ?? null;
     const cmp = order === 'ASC' ? '>' : '<';
     const stmt = this.store.db.prepare(
       `SELECT e.*, ${EVENT_CONTEXT_COLS}
        FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id
        WHERE e.owner_id = ? AND e.deleted_at IS NULL AND e.seq <= ?
-         AND (? IS NULL OR e.occurred_at >= ?) AND (? IS NULL OR e.occurred_at <= ?)
+         AND (? IS NULL OR ${SQL_TS('e.occurred_at')} >= ?) AND (? IS NULL OR ${SQL_TS('e.occurred_at')} <= ?)
          AND (? IS NULL OR c.conversation_id = ?)
-         AND (? IS NULL OR e.occurred_at ${cmp} ? OR (e.occurred_at = ? AND e.event_id ${cmp} ?))
-       ORDER BY e.occurred_at ${order}, e.event_id ${order} LIMIT ?`
+         AND (? IS NULL OR ${SQL_TS('e.occurred_at')} ${cmp} ? OR (${SQL_TS('e.occurred_at')} = ? AND e.event_id ${cmp} ?))
+       ORDER BY ${SQL_TS('e.occurred_at')} ${order}, e.event_id ${order} LIMIT ?`
     );
     while (events.length <= limit) {
-      const rows = stmt.all(
-        auth.ownerId, snapshotSeq, req.fromIso ?? null, req.fromIso ?? null, req.toIso ?? null, req.toIso ?? null,
-        req.conversationId ?? null, req.conversationId ?? null,
-        anchorAt, anchorAt, anchorAt, anchorId, batchSize
-      ) as Array<Record<string, unknown>>;
+      const rows = stmt.all(auth.ownerId, snapshotSeq, fromNorm, fromNorm, toNorm, toNorm, req.conversationId ?? null, req.conversationId ?? null, anchorAt, anchorAt, anchorAt, anchorId, batchSize) as Array<Record<string, unknown>>;
       if (rows.length === 0) break;
       for (const row of rows) {
         const ev = mapEventRow(row);
@@ -239,15 +234,14 @@ export class MemoryQueryEngine {
         if (events.length > limit) break;
       }
       const lastRaw = rows[rows.length - 1];
-      anchorAt = String(lastRaw.occurred_at);
+      anchorAt = normalizeIsoUtc(String(lastRaw.occurred_at)) ?? String(lastRaw.occurred_at);
       anchorId = String(lastRaw.event_id);
       if (rows.length < batchSize) break;
     }
     const hasMore = events.length > limit;
     const page = hasMore ? events.slice(0, limit) : events;
     const last = page[page.length - 1];
-    const nextCursor = hasMore && last
-      ? encodeTimelineCursor({ snapshotSeq, occurredAt: last.occurredAt, eventId: last.eventId, filterHash }) : null;
+    const nextCursor = hasMore && last ? encodeTimelineCursor({ snapshotSeq, occurredAt: last.occurredAt, eventId: last.eventId, filterHash }) : null;
     return { events: page, snapshotSeq, nextCursor };
   }
 

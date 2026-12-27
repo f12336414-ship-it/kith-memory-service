@@ -9,11 +9,32 @@ import { normalizeCompartment } from './sensitivity.js';
 import { mapEventRow, type MemoryCoreStore } from './store.js';
 import type { AuthContext, EventRecord, MemoryRecord, RecallItem, RecallRequest } from './types.js';
 
+export const SQL_TS = (col: string): string => `strftime('%Y-%m-%dT%H:%M:%fZ', ${col})`;
+
+export function taskEventPriority(item: { kind?: string; text?: string }): number {
+  const k = item.kind ?? '';
+  if (k === 'task.receipt' || k === 'task.status' || k === 'mission.status' || k === 'mission.node_status') return 0;
+  if (k.startsWith('task.') || k.startsWith('mission.') || (k === 'chat.system' && (item.text ?? '').startsWith('[后台任务回执 '))) return 1;
+  return 2;
+}
+
+export function parseIsoMs(raw?: string | null): number | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function normalizeIsoUtc(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const ms = parseIsoMs(raw);
+  return ms !== null ? new Date(ms).toISOString() : raw;
+}
+
 export const LATEST_AT_KNOWN_AT_SQL =
   `NOT EXISTS (SELECT 1 FROM memories m2 WHERE m2.owner_id = m.owner_id AND m2.memory_id = m.memory_id`
   + ` AND m2.status != 'withdrawn' AND m2.status != 'quarantined'`
-  + ` AND m2.recorded_at <= ? AND (m2.recorded_to IS NULL OR m2.recorded_to > ?)`
-  + ` AND (m2.valid_from > m.valid_from OR (m2.valid_from = m.valid_from AND m2.revision > m.revision)))`;
+  + ` AND ${SQL_TS('m2.recorded_at')} <= ? AND (m2.recorded_to IS NULL OR ${SQL_TS('m2.recorded_to')} > ?)`
+  + ` AND (${SQL_TS('m2.valid_from')} > ${SQL_TS('m.valid_from')} OR (${SQL_TS('m2.valid_from')} = ${SQL_TS('m.valid_from')} AND m2.revision > m.revision)))`;
 
 const MAX_WINDOW_BATCHES = 10;
 const MAX_WINDOW_SCAN_ROWS = 2000;
@@ -26,10 +47,13 @@ export function buildSensitivityClause(auth: AuthContext, col: string): { sql: s
 }
 
 export function matchesEventTemporal(ev: EventRecord, req: RecallRequest): boolean {
-  if (req.asOf && ev.occurredAt > req.asOf) return false;
-  if (req.knownAt && ev.recordedAt > req.knownAt) return false;
-  if (req.occurredFrom && ev.occurredAt < req.occurredFrom) return false;
-  if (req.occurredTo && ev.occurredAt > req.occurredTo) return false;
+  const occ = parseIsoMs(ev.occurredAt), rec = parseIsoMs(ev.recordedAt);
+  const asOf = parseIsoMs(req.asOf), knownAt = parseIsoMs(req.knownAt);
+  const from = parseIsoMs(req.occurredFrom), to = parseIsoMs(req.occurredTo);
+  if (asOf !== null && (occ === null ? ev.occurredAt > req.asOf! : occ > asOf)) return false;
+  if (knownAt !== null && (rec === null ? ev.recordedAt > req.knownAt! : rec > knownAt)) return false;
+  if (from !== null && (occ === null ? ev.occurredAt < req.occurredFrom! : occ < from)) return false;
+  if (to !== null && (occ === null ? ev.occurredAt > req.occurredTo! : occ > to)) return false;
   return true;
 }
 
@@ -39,9 +63,10 @@ export function isLatestMemoryAtKnownAt(
   m: MemoryRecord,
   knownAt: string
 ): boolean {
+  const k = normalizeIsoUtc(knownAt) ?? knownAt;
   const row = store.db.prepare(
     `SELECT 1 FROM memories m WHERE m.owner_id = ? AND m.memory_id = ? AND m.revision = ? AND ${LATEST_AT_KNOWN_AT_SQL} LIMIT 1`
-  ).get(ownerId, m.memoryId, m.revision, knownAt, knownAt);
+  ).get(ownerId, m.memoryId, m.revision, k, k);
   return Boolean(row);
 }
 
@@ -51,7 +76,7 @@ export function filterHistoricalSourceEventIds(
   items: RecallItem[],
   req: RecallRequest
 ): RecallItem[] {
-  if (!req.knownAt) return items;
+  if (!req.knownAt && !req.asOf) return items;
   const allIds = new Set<string>();
   for (const item of items) {
     if (item.targetKind !== 'memory') continue;
@@ -63,15 +88,17 @@ export function filterHistoricalSourceEventIds(
   const rows = store.db.prepare(
     `SELECT event_id, occurred_at, recorded_at FROM events WHERE owner_id = ? AND event_id IN (${placeholders})`
   ).all(ownerId, ...ids) as Array<{ event_id: string; occurred_at: string; recorded_at: string }>;
-  const tsById = new Map(rows.map((r) => [r.event_id, { occurredAt: r.occurred_at, recordedAt: r.recorded_at }]));
-  const knownAt = req.knownAt;
-  const asOf = req.asOf;
+  const tsById = new Map(rows.map((r) => [r.event_id, { occMs: parseIsoMs(r.occurred_at), recMs: parseIsoMs(r.recorded_at), occurredAt: r.occurred_at, recordedAt: r.recorded_at }]));
+  const knownAtMs = parseIsoMs(req.knownAt);
+  const asOfMs = parseIsoMs(req.asOf);
   return items.map((item) => {
     if (item.targetKind !== 'memory' || item.sourceEventIds.length === 0) return item;
     const filtered = item.sourceEventIds.filter((eid) => {
       const meta = tsById.get(eid);
-      if (!meta || meta.recordedAt > knownAt) return false;
-      return !asOf || meta.occurredAt <= asOf;
+      if (!meta) return false;
+      if (req.knownAt && (knownAtMs !== null && meta.recMs !== null ? meta.recMs > knownAtMs : meta.recordedAt > req.knownAt)) return false;
+      if (req.asOf && (asOfMs !== null && meta.occMs !== null ? meta.occMs > asOfMs : meta.occurredAt > req.asOf)) return false;
+      return true;
     });
     return filtered.length === item.sourceEventIds.length ? item : { ...item, sourceEventIds: filtered };
   });
@@ -95,16 +122,19 @@ export function searchAuthorizedWindowEvents(
   if (!allowPlaybooks) {
     clauses.push("e.kind NOT LIKE 'playbook\\_%' ESCAPE '\\'", "e.kind NOT LIKE 'playbook.%'");
   }
-  if (req.occurredFrom) { clauses.push('e.occurred_at >= ?'); baseParams.push(req.occurredFrom); }
-  if (req.occurredTo) { clauses.push('e.occurred_at <= ?'); baseParams.push(req.occurredTo); }
-  if (req.asOf) { clauses.push('e.occurred_at <= ?'); baseParams.push(req.asOf); }
-  if (req.knownAt) { clauses.push('e.recorded_at <= ?'); baseParams.push(req.knownAt); }
+  if (req.occurredFrom) { clauses.push(`${SQL_TS('e.occurred_at')} >= ?`); baseParams.push(normalizeIsoUtc(req.occurredFrom)!); }
+  if (req.occurredTo) { clauses.push(`${SQL_TS('e.occurred_at')} <= ?`); baseParams.push(normalizeIsoUtc(req.occurredTo)!); }
+  if (req.asOf) { clauses.push(`${SQL_TS('e.occurred_at')} <= ?`); baseParams.push(normalizeIsoUtc(req.asOf)!); }
+  if (req.knownAt) { clauses.push(`${SQL_TS('e.recorded_at')} <= ?`); baseParams.push(normalizeIsoUtc(req.knownAt)!); }
   const scope = buildEventScopeClause(auth, workHint);
   const sens = buildSensitivityClause(auth, 'e.sensitivity');
+  const orderPrefix = req.preferTaskEvents
+    ? `CASE WHEN e.kind IN ('task.receipt', 'task.status', 'mission.status', 'mission.node_status') THEN 0 WHEN e.kind LIKE 'task.%' OR e.kind LIKE 'mission.%' OR (e.kind = 'chat.system' AND e.body LIKE '[后台任务回执 %') THEN 1 ELSE 2 END ASC, `
+    : '';
   const sql = `SELECT e.*, ${EVENT_CONTEXT_COLS}
     FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id
     WHERE ${clauses.join(' AND ')} ${scope.sql} ${sens.sql}
-    ORDER BY e.occurred_at DESC, e.seq DESC LIMIT ? OFFSET ?`;
+    ORDER BY ${orderPrefix}${SQL_TS('e.occurred_at')} DESC, e.seq DESC LIMIT ? OFFSET ?`;
   const stmt = store.db.prepare(sql);
   const collected: EventRecord[] = [];
   for (let batch = 0, offset = 0; batch < MAX_WINDOW_BATCHES && offset < MAX_WINDOW_SCAN_ROWS; batch += 1, offset += batchSize) {
