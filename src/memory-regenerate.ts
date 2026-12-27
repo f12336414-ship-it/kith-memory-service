@@ -166,7 +166,10 @@ export function regenerateMemoryFromEvidenceInTx(
   const provingMatches = matches.filter((m) => normalizeText(m.cand.value) === bestNorm);
   const provingEventIds = [...new Set(provingMatches.map((m) => m.event.eventId))];
   const earliestProvingAt = provingMatches[0]?.event.occurredAt;
-  const nextValidFrom = earliestProvingAt && (!mem.validTo || earliestProvingAt < mem.validTo) ? earliestProvingAt : mem.validFrom;
+  const earliestMs = earliestProvingAt ? Date.parse(earliestProvingAt) : NaN;
+  const validToMs = mem.validTo ? Date.parse(mem.validTo) : NaN;
+  const beforeValidTo = !mem.validTo || (Number.isFinite(earliestMs) && Number.isFinite(validToMs) ? earliestMs < validToMs : earliestProvingAt < mem.validTo);
+  const nextValidFrom = earliestProvingAt && beforeValidTo ? earliestProvingAt : mem.validFrom;
   const aliveArtifactIds = mem.artifactIds.filter((aid) => Boolean(
     store.db.prepare('SELECT 1 FROM artifacts WHERE owner_id = ? AND artifact_id = ? AND deleted_at IS NULL').get(ownerId, aid)
   ));

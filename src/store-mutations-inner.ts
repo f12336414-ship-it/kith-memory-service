@@ -123,7 +123,7 @@ export function correctMemoryNoTx(store: MutationStorePort, ownerId: string, inp
   const explicitSens = assertValidSensitivity(input.sensitivity);
   assertStoreCorrectionBasisAllowed(store.db, ownerId, input.basis, input.sourceEventIds);
   const activeRow = store.db.prepare(
-    `SELECT * FROM memories WHERE owner_id = ? AND memory_id = ? AND status = 'active' AND recorded_to IS NULL ORDER BY valid_from DESC, revision DESC LIMIT 1`
+    `SELECT * FROM memories WHERE owner_id = ? AND memory_id = ? AND status = 'active' AND recorded_to IS NULL ORDER BY strftime('%Y-%m-%dT%H:%M:%fZ', valid_from) DESC, revision DESC LIMIT 1`
   ).get(ownerId, input.memoryId) as Record<string, unknown> | undefined;
   const latest = activeRow ? mapMemoryRow(activeRow) : store.getMemoryById(ownerId, input.memoryId);
   if (!latest) throw new MemoryError('MEMORY_NOT_FOUND', `Memory not found: ${input.memoryId}`, 404);

@@ -246,7 +246,7 @@ test('Wave 1 P0 #4: v4 migration and conflict-aware canonical tombstones prevent
 
     const migrated = new MemoryCoreStore(migDir);
     try {
-      assert.equal(Number(migrated.db.prepare('PRAGMA user_version').get().user_version), 4);
+      assert.ok(Number(migrated.db.prepare('PRAGMA user_version').get().user_version) >= 4);
       const cols = migrated.db.prepare('PRAGMA table_info(tombstones)').all().map((c) => c.name);
       assert.ok(cols.includes('key_kind'));
       assert.ok(cols.includes('origin_msg_hash'));

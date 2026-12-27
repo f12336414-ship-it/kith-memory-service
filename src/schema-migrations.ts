@@ -269,6 +269,7 @@ export function applySchemaMigrations(db: DatabaseSync): void {
   migrateSensitivityV2(db);
   migrateDelegationV3(db);
   migrateTombstoneIdentityV4(db);
+  migrateTemporalIndexesV5(db);
 }
 
 function migrateTombstoneIdentityV4(db: DatabaseSync): void {
@@ -281,5 +282,14 @@ function migrateTombstoneIdentityV4(db: DatabaseSync): void {
   const versionRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
   if (Number(versionRow?.user_version ?? 0) < 4) {
     db.exec('PRAGMA user_version = 4;');
+  }
+}
+
+function migrateTemporalIndexesV5(db: DatabaseSync): void {
+  db.exec('CREATE INDEX IF NOT EXISTS idx_event_context_owner_work ON event_context(owner_id, work_id, event_id);');
+  db.exec("CREATE INDEX IF NOT EXISTS idx_memories_owner_mem_valid_utc ON memories(owner_id, memory_id, strftime('%Y-%m-%dT%H:%M:%fZ', valid_from), revision);");
+  const versionRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
+  if (Number(versionRow?.user_version ?? 0) < 5) {
+    db.exec('PRAGMA user_version = 5;');
   }
 }

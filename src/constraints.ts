@@ -1,12 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  compareOccurredAt,
+  constraintRecordToPolicyRule,
+  enforcementRank,
+  isOccurredAfter,
+  isStatementSuppressedByRules,
+  resolveEffectiveRules,
+} from './constraint-algebra.js';
+import {
   extractConstraintSummary, loadCandidateWorks, resolveDirectiveTargets,
   resolveTargetScopesForDirective, type CandidateWorksMap,
 } from './constraint-scopes.js';
 import {
   classifyActionCategory, classifyEnforcement, extractTopicTokens, hasTopicOverlap,
-  isDirectiveEvent, isPermissiveStatement, resolveDirectivePolarity, scopesCompatible,
+  isDirectiveEvent, resolveDirectivePolarity,
 } from './directives.js';
 import { canEventMaterializeConstraint } from './provenance-policy.js';
 import {
@@ -18,32 +26,13 @@ import type {
   EntityKind, IngestMode, RecallItem,
 } from './types.js';
 
-export { extractConstraintSummary, loadCandidateWorks, resolveDirectiveTargets, resolveTargetScopesForDirective };
+export { compareOccurredAt, extractConstraintSummary, isOccurredAfter, loadCandidateWorks, resolveDirectiveTargets, resolveTargetScopesForDirective };
 export type { CandidateWorksMap };
 
 interface MemoryCoreStore {
   readonly db: DatabaseSync;
   nextSeq(ownerId: string): number;
   recordChange(ownerId: string, seq: number, targetKind: EntityKind, targetId: string, operation: string, revision: number | null, tombstoneKeyHash: string | null, nowIso: string): void;
-}
-
-const ENFORCEMENT_RANK: Readonly<Record<ConstraintEnforcement, number>> = { allow: 1, require_approval: 2, forbid: 3 };
-
-function enforcementRank(raw: unknown, polarity?: unknown): number {
-  if (raw === 'forbid' || raw === 'require_approval' || raw === 'allow') return ENFORCEMENT_RANK[raw];
-  return polarity === 'allow' ? 1 : 3;
-}
-
-export function compareOccurredAt(a: string, b: string): number {
-  const ta = Date.parse(a);
-  const tb = Date.parse(b);
-  if (Number.isFinite(ta) && Number.isFinite(tb)) return ta - tb;
-  return a < b ? -1 : (a > b ? 1 : 0);
-}
-
-export function isOccurredAfter(newerAt: string, newerSeq: number, olderAt: string, olderSeq: number): boolean {
-  const cmp = compareOccurredAt(newerAt, olderAt);
-  return cmp > 0 || (cmp === 0 && newerSeq > olderSeq);
 }
 
 function parseExcludedScopes(raw: unknown): string[] {
@@ -188,7 +177,7 @@ export function listApplicableActiveConstraints(
     `SELECT c.*, e.sensitivity AS source_sensitivity, ec.work_id AS event_work_id FROM constraints c
      LEFT JOIN events e ON e.owner_id = c.owner_id AND e.event_id = c.source_event_id
      LEFT JOIN event_context ec ON ec.owner_id = c.owner_id AND ec.event_id = c.source_event_id
-     WHERE c.owner_id = ? AND c.status = 'active' AND (e.event_id IS NULL OR e.deleted_at IS NULL) ${scopeClause}
+     WHERE c.owner_id = ? AND c.status IN ('active', 'superseded') AND (e.event_id IS NULL OR e.deleted_at IS NULL) ${scopeClause}
      ORDER BY c.occurred_at DESC, c.seq DESC`
   ).all(...params) as Array<Record<string, unknown>>;
   const allowedRows = rows.filter((r) => {
@@ -197,10 +186,7 @@ export function listApplicableActiveConstraints(
     return canReadConstraintOrigin(auth, originComp, normalizeSensitivity(r.source_sensitivity));
   });
   const effWork = callerWork ?? workHint;
-  const filtered = allowedRows.map(mapConstraintRow).filter((c) => {
-    if (opts?.asOf && compareOccurredAt(c.occurredAt, opts.asOf) > 0) return false;
-    if (opts?.knownAt && compareOccurredAt(c.recordedAt, opts.knownAt) > 0) return false;
-    if (c.appliesTo === 'global' && effWork && c.excludedScopes.includes(effWork)) return false;
+  const scopedRecords = allowedRows.map(mapConstraintRow).filter((c) => {
     if (grantScopes) {
       if (c.appliesTo !== 'global' && !grantScopes.includes(c.appliesTo)) return false;
       return !workHint || c.appliesTo === 'global' || c.appliesTo === workHint;
@@ -208,6 +194,12 @@ export function listApplicableActiveConstraints(
     if (auth.role === 'work-scoped-reader') return c.appliesTo === 'global' || Boolean(auth.workId && c.appliesTo === auth.workId);
     return !workHint || c.appliesTo === 'global' || c.appliesTo === workHint;
   });
+  const targetScope = effWork && effWork !== 'global' && effWork !== 'main' ? effWork : undefined;
+  const effective = resolveEffectiveRules(
+    scopedRecords.map(constraintRecordToPolicyRule),
+    { targetScope, asOf: opts?.asOf, knownAt: opts?.knownAt },
+  );
+  const filtered = effective.map((r) => r.record!).filter(Boolean);
   const limit = opts?.limit;
   return limit !== undefined && limit > 0 && filtered.length > limit ? filtered.slice(0, limit) : filtered;
 }
@@ -221,19 +213,14 @@ export function constraintConflictsWithStatement(
   statementTargets?: readonly string[],
   queryWorkScope?: string
 ): boolean {
-  if (constraint.polarity !== 'forbid' || !isOccurredAfter(constraint.occurredAt, constraint.seq, occurredAt, seq)) return false;
+  if (constraint.polarity !== 'forbid') return false;
   const effScope = scope ?? 'global';
-  if (constraint.appliesTo === 'global' && (
-    constraint.excludedScopes.includes(effScope)
-    || Boolean(statementTargets?.length && statementTargets.every((t) => constraint.excludedScopes.includes(t)))
-  )) return false;
-  const scopeHit = scopesCompatible(constraint.appliesTo, effScope)
-    || Boolean((effScope === 'main' || effScope === 'global') && statementTargets?.includes(constraint.appliesTo))
-    || Boolean(queryWorkScope && constraint.appliesTo === queryWorkScope && statementTargets?.includes('global'));
-  if (!scopeHit) return false;
-  if (!isPermissiveStatement(text)) return false;
-  if (constraint.actionCategory !== 'general' && classifyActionCategory(text) === constraint.actionCategory) return true;
-  return hasTopicOverlap(extractTopicTokens(constraint.summary), extractTopicTokens(text));
+  const targets = statementTargets && statementTargets.length > 0 ? statementTargets : [effScope];
+  return isStatementSuppressedByRules(
+    [constraintRecordToPolicyRule(constraint)],
+    { scope: effScope, targets, occurredAt, seq, text },
+    { queryWorkScope },
+  );
 }
 
 export function matchForbidConstraints(
@@ -246,14 +233,13 @@ export function matchForbidConstraints(
   statementTargets?: readonly string[],
   queryWorkScope?: string
 ): boolean {
-  let hit = false;
-  for (const c of forbidConstraints) {
-    if (constraintConflictsWithStatement(c, scope, occurredAt, seq, text, statementTargets, queryWorkScope)) {
-      triggeredIds?.add(c.constraintId);
-      hit = true;
-    }
-  }
-  return hit;
+  const effScope = scope ?? 'global';
+  const targets = statementTargets && statementTargets.length > 0 ? statementTargets : [effScope];
+  return isStatementSuppressedByRules(
+    forbidConstraints.filter((c) => c.polarity === 'forbid').map(constraintRecordToPolicyRule),
+    { scope: effScope, targets, occurredAt, seq, text },
+    { queryWorkScope, triggeredIds },
+  );
 }
 
 export function constraintRelevantToRecall(

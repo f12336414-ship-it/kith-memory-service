@@ -109,6 +109,49 @@ export function filterHistoricalSourceEventIds(
   });
 }
 
+export function batchLoadEventStamps(
+  store: MemoryCoreStore,
+  ownerId: string,
+  memories: readonly MemoryRecord[],
+): Map<string, { seq: number; occurredAt: string }> {
+  const ids = new Set<string>();
+  for (const m of memories) {
+    for (const eid of m.sourceEventIds) ids.add(eid);
+  }
+  const map = new Map<string, { seq: number; occurredAt: string }>();
+  if (ids.size === 0) return map;
+  const list = [...ids];
+  for (let i = 0; i < list.length; i += 200) {
+    const chunk = list.slice(i, i + 200);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = store.db.prepare(
+      `SELECT event_id, seq, occurred_at FROM events WHERE owner_id = ? AND event_id IN (${placeholders})`
+    ).all(ownerId, ...chunk) as Array<{ event_id: string; seq: number; occurred_at: string }>;
+    for (const r of rows) {
+      map.set(String(r.event_id), { seq: Number(r.seq), occurredAt: String(r.occurred_at) });
+    }
+  }
+  return map;
+}
+
+export function resolveMemoryStamp(
+  m: MemoryRecord,
+  stampMap: ReadonlyMap<string, { seq: number; occurredAt: string }>,
+): { seq: number; occurredAt: string } {
+  let maxSeq: number | null = null;
+  let bestAt = m.validFrom;
+  let bestMs = Date.parse(bestAt);
+  for (const eid of m.sourceEventIds) {
+    const s = stampMap.get(eid);
+    if (!s) continue;
+    if (maxSeq === null || s.seq > maxSeq) maxSeq = s.seq;
+    const ms = Date.parse(s.occurredAt);
+    const newer = Number.isFinite(ms) && Number.isFinite(bestMs) ? ms > bestMs : s.occurredAt > bestAt;
+    if (newer) { bestAt = s.occurredAt; bestMs = ms; }
+  }
+  return { seq: maxSeq ?? m.seq, occurredAt: bestAt };
+}
+
 export function searchAuthorizedWindowEvents(
   store: MemoryCoreStore,
   ownerId: string,
@@ -134,8 +177,12 @@ export function searchAuthorizedWindowEvents(
   const scope = buildEventScopeClause(auth, workHint);
   const sens = buildSensitivityClause(auth, 'e.sensitivity');
   const orderPrefix = req.preferTaskEvents ? `${TASK_EVENT_PRIORITY_SQL}, ` : '';
+  const useInnerWorkJoin = Boolean(hintComp !== null && !auth.grantedEventIds?.length);
+  const joinSql = useInnerWorkJoin
+    ? 'JOIN event_context c ON c.event_id = e.event_id AND c.owner_id = e.owner_id'
+    : 'LEFT JOIN event_context c ON c.event_id = e.event_id';
   const sql = `SELECT e.*, ${EVENT_CONTEXT_COLS}
-    FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id
+    FROM events e ${joinSql}
     WHERE ${clauses.join(' AND ')} ${scope.sql} ${sens.sql}
     ORDER BY ${orderPrefix}${SQL_TS('e.occurred_at')} DESC, e.seq DESC LIMIT ? OFFSET ?`;
   const stmt = store.db.prepare(sql);

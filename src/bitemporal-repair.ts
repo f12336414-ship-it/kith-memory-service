@@ -28,7 +28,7 @@ export function repairMemoryTimelineAfterWithdrawInTx(
     `SELECT revision, status, subject, value, applies_to, valid_from, valid_to
      FROM memories
      WHERE owner_id = ? AND memory_id = ? AND recorded_to IS NULL AND status IN ('active', 'superseded', 'quarantined')
-     ORDER BY valid_from ASC, revision ASC`
+     ORDER BY strftime('%Y-%m-%dT%H:%M:%fZ', valid_from) ASC, revision ASC`
   ).all(ownerId, memoryId) as unknown as RepairRow[];
   if (rows.length === 0 || rows.some((r) => r.status === 'quarantined')) return 0;
 

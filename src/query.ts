@@ -1,11 +1,19 @@
-import { constraintRelevantToRecall, isOccurredAfter, listApplicableActiveConstraints, loadCandidateWorks, matchForbidConstraints, resolveDirectiveTargets, type CandidateWorksMap } from './constraints.js';
-import { directiveConflictsWithMemory, extractTopicTokens, hasTopicOverlap, isPermissiveStatement, isRestrictiveDirective, scopesCompatible } from './directives.js';
+import {
+  constraintRecordToPolicyRule,
+  directiveEventsToPolicyRules,
+  isStatementSuppressedByRules,
+} from './constraint-algebra.js';
+import { constraintRelevantToRecall, listApplicableActiveConstraints, loadCandidateWorks, resolveDirectiveTargets, type CandidateWorksMap } from './constraints.js';
+import { isPermissiveStatement } from './directives.js';
 import { collectUnextractedTailFromStore, isNewerMemoryRevision, matchesMemoryTemporal, searchFtsWithFallback } from './query-fts.js';
-import { filterHistoricalSourceEventIds, isLatestMemoryAtKnownAt, matchesEventTemporal, normalizeIsoUtc, queryTimelineBatch, taskEventPriority } from './query-temporal.js';
+import {
+  batchLoadEventStamps, filterHistoricalSourceEventIds, isLatestMemoryAtKnownAt, matchesEventTemporal,
+  normalizeIsoUtc, queryTimelineBatch, resolveMemoryStamp, taskEventPriority,
+} from './query-temporal.js';
 import { canReadArtifact, canReadEventRecord, canReadMemoryRecord, canUseSidecarReflect, sameCompartmentOrGlobal } from './query-access.js';
 import {
   applyBudget, clampSidecarBudgetMs, computeTimelineFilterHash, constraintToItem, decodeTimelineCursor,
-  dedupRecallItems, DEFAULT_REFLECT_SIDECAR_BUDGET_MS, effectiveMemoryOccurredAt, effectiveMemorySeq, encodeTimelineCursor, eventToItem,
+  dedupRecallItems, DEFAULT_REFLECT_SIDECAR_BUDGET_MS, encodeTimelineCursor, eventToItem,
   isPlaybookKind, lifecycleStatusForKind, memoryToItem, passesSidecarGate, type ReflectRequest,
   type ReflectResponse, runSidecarWithBudget, sidecarRankScore, synthesizeLocalReflection, traceProvenanceFromStore,
 } from './query-helpers.js';
@@ -85,21 +93,21 @@ export class MemoryQueryEngine {
     let cachedWorks: CandidateWorksMap | null = null;
     const getWorks = () => (cachedWorks ??= loadCandidateWorks(this.store.db, ownerId));
     const { recentUnextractedEvents: rawUnextracted, activeDirectives } = collectUnextractedTailFromStore(this.store, ownerId, state.extractedThrough, committedSeq, auth, workHint, { asOf: req.asOf, knownAt: req.knownAt, occurredFrom: req.occurredFrom, occurredTo: req.occurredTo, preferTaskEvents: req.preferTaskEvents });
+    const allPolicyRules = [
+      ...activeConstraints.map(constraintRecordToPolicyRule),
+      ...(activeDirectives.length > 0 ? directiveEventsToPolicyRules(this.store.db, ownerId, activeDirectives, getWorks()) : []),
+    ];
     const isSuppressedEvent = (ev: EventRecord, recordTrigger: boolean): boolean => {
       if (!ev.body || !isPermissiveStatement(ev.body)) return false;
       const evScope = ev.context?.workId ?? 'global';
       const stmtTargets = resolveDirectiveTargets(this.store.db, ownerId, evScope, ev.body, getWorks()).targets;
-      if (matchForbidConstraints(forbidConstraints, evScope, ev.occurredAt, ev.seq, ev.body, recordTrigger ? triggeredConstraintIds : undefined, stmtTargets, queryWorkScope)) return true;
-      const evTokens = extractTopicTokens(ev.body);
-      return activeDirectives.some((d) => {
-        if (!isOccurredAfter(d.occurredAt, d.seq, ev.occurredAt, ev.seq) || !isRestrictiveDirective(d.body ?? '')) return false;
-        const dTargets = resolveDirectiveTargets(this.store.db, ownerId, d.context?.workId, d.body ?? '', getWorks()).targets;
-        const scopeMatch = scopesCompatible(d.context?.workId, evScope) || dTargets.some((t) => stmtTargets.includes(t));
-        return scopeMatch && hasTopicOverlap(extractTopicTokens(d.body ?? ''), evTokens);
-      });
+      return isStatementSuppressedByRules(
+        allPolicyRules,
+        { scope: evScope, targets: stmtTargets, occurredAt: ev.occurredAt, seq: ev.seq, text: ev.body },
+        { queryWorkScope, asOf: req.asOf, knownAt: req.knownAt, triggeredIds: recordTrigger ? triggeredConstraintIds : undefined },
+      );
     };
-    const isHistorical = Boolean(req.asOf || req.knownAt);
-    const recentUnextractedEvents = isHistorical ? rawUnextracted : rawUnextracted.filter((it) => {
+    const recentUnextractedEvents = rawUnextracted.filter((it) => {
       if (!isPermissiveStatement(it.text)) return true;
       const ev = this.store.getEventById(ownerId, it.id);
       return ev ? !isSuppressedEvent(ev, false) : true;
@@ -112,25 +120,27 @@ export class MemoryQueryEngine {
         if (!prev || isNewerMemoryRevision(entry.memory, prev)) bestMem.set(entry.memory.memoryId, entry.memory);
       }
     }
+    const stampMap = batchLoadEventStamps(
+      this.store,
+      ownerId,
+      collected.map((e) => e.memory).filter((m): m is MemoryRecord => Boolean(m)),
+    );
     const suppressedStaleMemoryIds: string[] = [];
     const filteredItems: RecallItem[] = [];
     for (const entry of collected) {
       if (entry.memory && bestMem && entry.memory.revision !== bestMem.get(entry.memory.memoryId)?.revision) continue;
-      if (entry.memory && !isHistorical) {
+      if (entry.memory) {
         const memText = `${entry.memory.subject} ${entry.memory.value}`;
-        const memSeq = effectiveMemorySeq(this.store, ownerId, entry.memory);
-        const memOccurredAt = effectiveMemoryOccurredAt(this.store, ownerId, entry.memory);
+        const { seq: memSeq, occurredAt: memOccurredAt } = resolveMemoryStamp(entry.memory, stampMap);
         const memTargets = resolveDirectiveTargets(this.store.db, ownerId, entry.memory.appliesTo, memText, getWorks()).targets;
-        const hitConstraint = matchForbidConstraints(forbidConstraints, entry.memory.appliesTo, memOccurredAt, memSeq, memText, triggeredConstraintIds, memTargets, queryWorkScope);
-        const hitDirective = activeDirectives.some((d) => {
-          if (directiveConflictsWithMemory(d.body ?? '', d.context?.workId, d.occurredAt, d.seq, { ...entry.memory!, seq: memSeq, occurredAt: memOccurredAt })) return true;
-          if (!isOccurredAfter(d.occurredAt, d.seq, memOccurredAt, memSeq) || !isRestrictiveDirective(d.body ?? '') || !isPermissiveStatement(memText)) return false;
-          const dTargets = resolveDirectiveTargets(this.store.db, ownerId, d.context?.workId, d.body ?? '', getWorks()).targets;
-          return dTargets.some((t) => memTargets.includes(t)) && hasTopicOverlap(extractTopicTokens(d.body ?? ''), extractTopicTokens(memText));
-        });
-        if (hitConstraint || hitDirective) { suppressedStaleMemoryIds.push(entry.memory.memoryId); continue; }
+        const suppressed = isStatementSuppressedByRules(
+          allPolicyRules,
+          { scope: entry.memory.appliesTo, targets: memTargets, occurredAt: memOccurredAt, seq: memSeq, text: memText },
+          { queryWorkScope, asOf: req.asOf, knownAt: req.knownAt, triggeredIds: triggeredConstraintIds },
+        );
+        if (suppressed) { suppressedStaleMemoryIds.push(entry.memory.memoryId); continue; }
       }
-      if (entry.event && !isHistorical && isSuppressedEvent(entry.event, true)) {
+      if (entry.event && isSuppressedEvent(entry.event, true)) {
         suppressedStaleMemoryIds.push(entry.event.eventId);
         continue;
       }
