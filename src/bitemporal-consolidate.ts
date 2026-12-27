@@ -1,3 +1,4 @@
+import { loadSliceSourceStamps, maxConfirmedMs, splitCorroboratedSliceNoTx } from './bitemporal-split.js';
 import { insertCognitionProposal } from './cognition-proposals.js';
 import type { ExtractedMemoryCandidate } from './cognition-types.js';
 import { mapMemoryRow } from './row-mappers.js';
@@ -146,6 +147,14 @@ function handleLateHistoricalBackfill(
     summary.deduplicated += 1;
     return;
   }
+  if (prevSlice) {
+    const prevStamps = loadSliceSourceStamps(store, ownerId, prevSlice);
+    if (candMs < maxConfirmedMs(prevSlice, prevStamps)) {
+      const outcome = splitCorroboratedSliceNoTx(store, ownerId, prevSlice, prevStamps, event, cand, candValidFrom, candMs, candMeta, nowIso);
+      if (outcome === 'split') summary.evolved += 1; else summary.skipped += 1;
+      return;
+    }
+  }
   const validTo = nextSlice ? nextSlice.validFrom : existing.validFrom;
   const backfilled = insertHistoricalMemoryRevisionNoTx(store, ownerId, {
     memoryId: existing.memoryId, kind: existing.kind, subjectKey: existing.subjectKey,
@@ -174,9 +183,11 @@ export function consolidateExistingMemoryBitemporal(
   const candMs = parseIsoUtcMs(incomingValidFrom);
   const existingMs = parseIsoUtcMs(existing.validFrom);
   const existingSrcSeq = maxSourceEventSeq(store, ownerId, existing.sourceEventIds);
+  const existingStamps = loadSliceSourceStamps(store, ownerId, existing);
+  const existingMaxMs = maxConfirmedMs(existing, existingStamps);
 
   if (cand.operation === 'withdraw') {
-    if (candMs < existingMs || (candMs === existingMs && existingSrcSeq !== null && event.seq <= existingSrcSeq)) {
+    if (candMs < existingMaxMs || (candMs === existingMaxMs && existingSrcSeq !== null && event.seq <= existingSrcSeq)) {
       summary.skipped += 1;
       return;
     }
@@ -216,6 +227,12 @@ export function consolidateExistingMemoryBitemporal(
     );
     summary.skipped += 1;
     summary.deferred = (summary.deferred ?? 0) + 1;
+    return;
+  }
+
+  if (candMs < existingMaxMs) {
+    const outcome = splitCorroboratedSliceNoTx(store, ownerId, existing, existingStamps, event, cand, incomingValidFrom, candMs, candMeta, nowIso);
+    if (outcome === 'split') summary.evolved += 1; else summary.skipped += 1;
     return;
   }
 
