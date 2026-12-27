@@ -1,21 +1,10 @@
-import { extractTopicTokens, hasTopicOverlap } from './directives.js';
-import {
-  buildEventScopeClause,
-  buildMemoryScopeClause,
-  canReadEventRecord,
-  canReadMemoryRecord,
-  sameCompartmentOrGlobal,
-} from './query-access.js';
+import { compareOccurredAt, enforcementRank } from './constraint-algebra.js';
+import { classifyEnforcement, extractTopicTokens, hasTopicOverlap, resolveDirectivePolarity } from './directives.js';
+import { buildEventScopeClause, buildMemoryScopeClause, canReadEventRecord, canReadMemoryRecord, sameCompartmentOrGlobal } from './query-access.js';
 import { eventToItem, isPlaybookKind } from './query-helpers.js';
 import {
-  buildSensitivityClause,
-  LATEST_AT_KNOWN_AT_SQL,
-  matchesEventTemporal,
-  normalizeIsoUtc,
-  parseIsoMs,
-  searchAuthorizedWindowEvents,
-  SQL_TS,
-  TASK_EVENT_PRIORITY_SQL,
+  buildSensitivityClause, countWindowEventsBounded, LATEST_AT_KNOWN_AT_SQL, matchesEventTemporal,
+  normalizeIsoUtc, parseIsoMs, searchAuthorizedWindowEvents, SQL_TS, TASK_EVENT_PRIORITY_SQL,
 } from './query-temporal.js';
 import { EVENT_CONTEXT_COLS } from './row-mappers.js';
 import { normalizeCompartment } from './sensitivity.js';
@@ -114,7 +103,7 @@ export function searchAuthorizedFtsMemories(
   const scope = buildMemoryScopeClause(auth, workHint);
   const sens = buildSensitivityClause(auth, 'm.sensitivity');
   const sql = `SELECT m.* FROM memories_fts f
-    JOIN memories m ON m.memory_id = f.memory_id AND m.revision = f.revision
+    CROSS JOIN memories m ON m.memory_id = f.memory_id AND m.revision = f.revision
     WHERE ${clauses.join(' AND ')} ${scope.sql} ${sens.sql}
     ORDER BY bm25(memories_fts) LIMIT ? OFFSET ?`;
 
@@ -158,6 +147,15 @@ export function searchAuthorizedFtsEvents(
   relaxed?: RelaxedMatchOpts
 ): EventRecord[] {
   if (!matchExpr || auth.restrictedNoPrivate || targetCount <= 0) return [];
+  if (req.occurredFrom && req.occurredTo) {
+    const fromNorm = normalizeIsoUtc(req.occurredFrom)!, toNorm = normalizeIsoUtc(req.occurredTo)!;
+    if (countWindowEventsBounded(store, ownerId, fromNorm, toNorm, 4000) <= 4000) {
+      return searchAuthorizedWindowEvents(store, ownerId, req, auth, allowPlaybooks, targetCount, {
+        textPredicate: (body) => relaxed ? matchesRelaxedQueryTokens(body, relaxed.tokens, relaxed.minHits) : matchesExactQueryTerms(body, req.query),
+        maxScanRows: 4000,
+      });
+    }
+  }
   const limit = Math.max(1, Math.min(20, Math.trunc(req.limit ?? 5)));
   const batchSize = Math.max(limit * 10, 50);
   const workHint = req.workHint?.trim() || undefined;
@@ -182,7 +180,7 @@ export function searchAuthorizedFtsEvents(
   const sens = buildSensitivityClause(auth, 'e.sensitivity');
   const sql = `SELECT e.*, ${EVENT_CONTEXT_COLS}
     FROM events_fts f
-    JOIN events e ON e.event_id = f.event_id
+    CROSS JOIN events e ON e.event_id = f.event_id
     LEFT JOIN event_context c ON c.event_id = e.event_id
     WHERE ${clauses.join(' AND ')} ${scope.sql} ${sens.sql}
     ORDER BY ${req.preferTaskEvents ? `${TASK_EVENT_PRIORITY_SQL}, ` : ''}bm25(events_fts) LIMIT ? OFFSET ?`;
@@ -230,10 +228,11 @@ export function collectUnextractedTailFromStore(
   const sens = buildSensitivityClause(auth, 'e.sensitivity');
   const tempSql = tempClauses.length > 0 ? ` AND ${tempClauses.join(' AND ')}` : '';
   const baseSql = `SELECT e.*, ${EVENT_CONTEXT_COLS} FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id WHERE e.owner_id = ? AND e.seq > ? AND e.deleted_at IS NULL AND e.body IS NOT NULL${tempSql} ${sens.sql}`;
-  const dirRows = store.db.prepare(`${baseSql} AND e.is_directive = 1 ORDER BY ${SQL_TS('e.occurred_at')} DESC, e.seq DESC LIMIT 200`).all(ownerId, extractedThrough, ...tempParams, ...sens.params) as Array<Record<string, unknown>>;
+  const dirRows = (store.db.prepare(`${baseSql} AND e.is_directive = 1 ORDER BY ${SQL_TS('e.occurred_at')} DESC, e.seq DESC LIMIT 200`).all(ownerId, extractedThrough, ...tempParams, ...sens.params) as Array<Record<string, unknown>>).map(mapEventRow);
+  const dirRank = (ev: EventRecord) => { const p = resolveDirectivePolarity(ev.body ?? ''); return p ? enforcementRank(classifyEnforcement(ev.body ?? '', p), p) : 0; };
+  dirRows.sort((a, b) => compareOccurredAt(b.occurredAt, a.occurredAt) || dirRank(b) - dirRank(a) || b.seq - a.seq);
   const seenTopicSets: Array<{ scope: string; tokens: Set<string> }> = [];
-  for (const row of dirRows) {
-    const ev = mapEventRow(row);
+  for (const ev of dirRows) {
     if (!canReadEventRecord(auth, ev)) continue;
     if (workHint && ev.context?.workId && ev.context.workId !== workHint && ev.context.workId !== 'global') continue;
     const scope = ev.context?.workId ?? 'global';

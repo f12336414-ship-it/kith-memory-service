@@ -163,7 +163,9 @@ export function resolveEffectiveRules(
     surviving = inTime.filter((r) => !inTime.some((other) => {
       if (other === r || !rulesOverlapAction(r, other)) return false;
       if (other.appliesTo === r.appliesTo) return compareRulePrecedence(other, r) > 0;
-      if (other.appliesTo !== 'global' || compareOccurredAt(other.occurredAt, r.occurredAt) <= 0) return false;
+      const cmp = compareOccurredAt(other.occurredAt, r.occurredAt);
+      if (cmp === 0 && other.polarity === 'forbid' && r.polarity === 'allow') return true;
+      if (other.appliesTo !== 'global' || cmp <= 0) return false;
       if (!other.excludedScopes.includes(r.appliesTo)) return other.polarity !== r.polarity;
       return other.polarity === 'forbid' && r.polarity === 'forbid';
     }));
@@ -218,9 +220,11 @@ export function isStatementSuppressedByRules(
 
   for (const scope of checkScopes) {
     const effective = resolveEffectiveRules(inTime, { targetScope: scope });
-    const candidates = effective.filter((r) =>
-      rulesOverlapAction(r, stmtAction) && isOccurredAfter(r.occurredAt, r.seq, stmt.occurredAt, stmt.seq)
-    );
+    const candidates = effective.filter((r) => {
+      if (!rulesOverlapAction(r, stmtAction)) return false;
+      const cmp = compareOccurredAt(r.occurredAt, stmt.occurredAt);
+      return cmp > 0 || (cmp === 0 && (r.polarity === 'forbid' || r.seq > stmt.seq));
+    });
     let winner: PolicyRule | undefined;
     for (const cand of candidates) {
       if (!winner || compareRulePrecedence(cand, winner) > 0) winner = cand;

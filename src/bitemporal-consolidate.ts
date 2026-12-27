@@ -1,6 +1,8 @@
 import { loadSliceSourceStamps, maxConfirmedMs, splitCorroboratedSliceNoTx } from './bitemporal-split.js';
 import { insertCognitionProposal } from './cognition-proposals.js';
 import type { ExtractedMemoryCandidate } from './cognition-types.js';
+import { enforcementRank } from './constraint-algebra.js';
+import { classifyEnforcement, resolveDirectivePolarity } from './directives.js';
 import { mapMemoryRow } from './row-mappers.js';
 import {
   assertValidTemporalInterval,
@@ -38,6 +40,14 @@ export function normalizeClaimValue(text: string): string {
 export function parseIsoUtcMs(raw: string): number {
   const ms = Date.parse(raw);
   return Number.isFinite(ms) ? ms : 0;
+}
+
+function ruleMemoryRank(text: string): number {
+  const p = resolveDirectivePolarity(text);
+  if (p) return enforcementRank(classifyEnforcement(text, p), p);
+  if (/禁止|需确认/.test(text)) return 3;
+  if (/允许/.test(text)) return 1;
+  return 0;
 }
 
 function maxSourceEventSeq(store: MemoryCoreStore, ownerId: string, sourceEventIds: readonly string[]): number | null {
@@ -111,8 +121,12 @@ function handleLateHistoricalBackfill(
       summary.deduplicated += 1;
       return;
     }
+    const isRulePair = cand.kind === 'rule' && exactSlice.kind === 'rule';
+    const candRank = isRulePair ? ruleMemoryRank(cand.value) : 0;
+    const existRank = isRulePair ? ruleMemoryRank(exactSlice.value) : 0;
+    if (isRulePair && candRank < existRank) { summary.skipped += 1; return; }
     const exactSrcSeq = maxSourceEventSeq(store, ownerId, exactSlice.sourceEventIds);
-    if (exactSrcSeq !== null && event.seq <= exactSrcSeq) {
+    if (!(isRulePair && candRank > existRank) && exactSrcSeq !== null && event.seq <= exactSrcSeq) {
       summary.skipped += 1;
       return;
     }
@@ -216,9 +230,15 @@ export function consolidateExistingMemoryBitemporal(
     return;
   }
 
-  if (candMs === existingMs && existingSrcSeq !== null && event.seq <= existingSrcSeq) {
-    summary.skipped += 1;
-    return;
+  if (candMs === existingMs) {
+    const isRulePair = cand.kind === 'rule' && existing.kind === 'rule';
+    const candRank = isRulePair ? ruleMemoryRank(cand.value) : 0;
+    const existRank = isRulePair ? ruleMemoryRank(existing.value) : 0;
+    if (isRulePair && candRank < existRank) { summary.skipped += 1; return; }
+    if (!(isRulePair && candRank > existRank) && existingSrcSeq !== null && event.seq <= existingSrcSeq) {
+      summary.skipped += 1;
+      return;
+    }
   }
 
   if ((existing.basis === 'user_explicit' || existing.basis === 'verified_receipt') && cand.basis === 'model_inferred') {

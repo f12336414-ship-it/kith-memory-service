@@ -152,17 +152,34 @@ export function resolveMemoryStamp(
   return { seq: maxSeq ?? m.seq, occurredAt: bestAt };
 }
 
+export function countWindowEventsBounded(
+  store: MemoryCoreStore,
+  ownerId: string,
+  fromIso: string,
+  toIso: string,
+  cap = 4000
+): number {
+  const row = store.db.prepare(
+    `SELECT COUNT(*) AS n FROM (SELECT 1 FROM events WHERE owner_id = ? AND ${SQL_TS('occurred_at')} >= ? AND ${SQL_TS('occurred_at')} <= ? LIMIT ?)`
+  ).get(ownerId, fromIso, toIso, cap + 1) as { n?: number } | undefined;
+  return Number(row?.n ?? 0);
+}
+
 export function searchAuthorizedWindowEvents(
   store: MemoryCoreStore,
   ownerId: string,
   req: RecallRequest,
   auth: AuthContext,
   allowPlaybooks: boolean,
-  targetCount: number
+  targetCount: number,
+  opts?: { textPredicate?: (body: string) => boolean; maxScanRows?: number }
 ): EventRecord[] {
   if (auth.restrictedNoPrivate || targetCount <= 0) return [];
   const limit = Math.max(1, Math.min(20, Math.trunc(req.limit ?? 5)));
-  const batchSize = Math.max(limit * 10, 50);
+  const hasText = Boolean(opts?.textPredicate);
+  const batchSize = hasText ? Math.max(limit * 20, 500) : Math.max(limit * 10, 50);
+  const maxScanRows = opts?.maxScanRows ?? (hasText ? 4000 : MAX_WINDOW_SCAN_ROWS);
+  const maxBatches = hasText ? Math.ceil(maxScanRows / batchSize) + 1 : MAX_WINDOW_BATCHES;
   const workHint = req.workHint?.trim() || undefined;
   const hintComp = normalizeCompartment(workHint);
   const clauses: string[] = ['e.owner_id = ?', 'e.deleted_at IS NULL', 'e.body IS NOT NULL'];
@@ -187,7 +204,7 @@ export function searchAuthorizedWindowEvents(
     ORDER BY ${orderPrefix}${SQL_TS('e.occurred_at')} DESC, e.seq DESC LIMIT ? OFFSET ?`;
   const stmt = store.db.prepare(sql);
   const collected: EventRecord[] = [];
-  for (let batch = 0, offset = 0; batch < MAX_WINDOW_BATCHES && offset < MAX_WINDOW_SCAN_ROWS; batch += 1, offset += batchSize) {
+  for (let batch = 0, offset = 0; batch < maxBatches && offset < maxScanRows; batch += 1, offset += batchSize) {
     const rows = stmt.all(...baseParams, ...scope.params, ...sens.params, batchSize, offset) as Array<Record<string, unknown>>;
     if (rows.length === 0) break;
     for (const row of rows) {
@@ -195,6 +212,7 @@ export function searchAuthorizedWindowEvents(
       if (ev.deletedAt || !ev.body || (!allowPlaybooks && isPlaybookKind(ev.kind))) continue;
       if (!matchesEventTemporal(ev, req) || !canReadEventRecord(auth, ev)) continue;
       if (workHint && normalizeCompartment(ev.context?.workId) !== hintComp && !auth.grantedEventIds?.includes(ev.eventId)) continue;
+      if (opts?.textPredicate && !opts.textPredicate(ev.body)) continue;
       collected.push(ev);
       if (collected.length >= targetCount) return collected;
     }
