@@ -1,3 +1,4 @@
+import { consolidateExistingMemoryBitemporal, type ConsolidationWriters } from './bitemporal-consolidate.js';
 import { insertCognitionProposal } from './cognition-proposals.js';
 import type { ExtractedMemoryCandidate } from './cognition-types.js';
 import { verifyCognitionCandidate } from './cognition-verifier.js';
@@ -7,11 +8,10 @@ import { mapMemoryRow } from './row-mappers.js';
 import {
   correctMemoryNoTx,
   createMemoryNoTx,
-  resolveClaimAccessInTx,
   withdrawMemoryNoTx,
 } from './store-mutations-inner.js';
 import type { MemoryCoreStore } from './store.js';
-import { sha256Hex, tokenizeForFts } from './tokenizer.js';
+import { sha256Hex } from './tokenizer.js';
 import type { EventRecord, MemoryRecord } from './types.js';
 
 export type { ExtractedMemoryCandidate };
@@ -25,10 +25,6 @@ export interface ConsolidationSummary {
   deferred?: number;
   rejected?: number;
   discardedStaleSource?: boolean;
-}
-
-function normalizeValue(text: string): string {
-  return text.toLowerCase().replace(/[\s，,。；;！!：:、'"“”‘’()（）]+/g, ' ').trim();
 }
 
 function domainPrefixOf(subjectKey: string): string | null {
@@ -82,25 +78,12 @@ function findMatchingActiveMemory(
   return null;
 }
 
-function maxSourceEventSeq(store: MemoryCoreStore, ownerId: string, sourceEventIds: readonly string[]): number | null {
-  if (sourceEventIds.length === 0) return null;
-  const placeholders = sourceEventIds.map(() => '?').join(', ');
-  const row = store.db.prepare(
-    `SELECT MAX(seq) AS max_seq FROM events WHERE owner_id = ? AND event_id IN (${placeholders})`
-  ).get(ownerId, ...sourceEventIds) as { max_seq: number | null } | undefined;
-  return row && row.max_seq !== null ? Number(row.max_seq) : null;
-}
-
 function consolidateCandidatesWithWriters(
   store: MemoryCoreStore,
   ownerId: string,
   event: EventRecord,
   candidates: readonly ExtractedMemoryCandidate[],
-  writers: {
-    create: typeof createMemoryNoTx;
-    correct: typeof correctMemoryNoTx;
-    withdraw: typeof withdrawMemoryNoTx;
-  }
+  writers: ConsolidationWriters
 ): ConsolidationSummary {
   const summary: ConsolidationSummary = {
     created: 0, evolved: 0, deduplicated: 0, withdrawn: 0, skipped: 0, deferred: 0, rejected: 0,
@@ -132,19 +115,12 @@ function consolidateCandidatesWithWriters(
     }
 
     const existing = findMatchingActiveMemory(store, ownerId, cand);
-    const existingSrcSeq = existing ? maxSourceEventSeq(store, ownerId, existing.sourceEventIds) : null;
-    if (cand.operation === 'withdraw') {
-      if (existing && (existingSrcSeq === null || event.seq > existingSrcSeq)) {
-        writers.withdraw(store, ownerId, existing.memoryId, existing.revision, `auto_withdraw:${event.eventId}`);
-        summary.withdrawn += 1;
-      } else {
-        summary.skipped += 1;
-      }
-      continue;
-    }
-
-    const candMeta = cand.metadata ? { ...cand.metadata } as Record<string, unknown> : null;
     if (!existing) {
+      if (cand.operation === 'withdraw') {
+        summary.skipped += 1;
+        continue;
+      }
+      const candMeta = cand.metadata ? { ...cand.metadata } as Record<string, unknown> : null;
       const created = writers.create(store, ownerId, {
         kind: cand.kind,
         subjectKey: cand.subjectKey,
@@ -164,62 +140,8 @@ function consolidateCandidatesWithWriters(
       summary.created += 1;
       continue;
     }
-    if (existingSrcSeq !== null && event.seq <= existingSrcSeq) {
-      summary.skipped += 1;
-      continue;
-    }
-    if (normalizeValue(existing.value) === normalizeValue(cand.value)) {
-      const merged = existing.sourceEventIds.includes(event.eventId)
-        ? existing.sourceEventIds
-        : [...existing.sourceEventIds, event.eventId];
-      const access = resolveClaimAccessInTx(
-        store.db, ownerId, merged, existing.artifactIds, existing.appliesTo, cand.sensitivity, existing
-      );
-      const accessChanged = access.appliesTo !== existing.appliesTo || access.sensitivity !== existing.sensitivity;
-      store.db.prepare('UPDATE memories SET source_event_ids_json = ?, applies_to = ?, sensitivity = ? WHERE owner_id = ? AND memory_id = ? AND revision = ?')
-        .run(JSON.stringify(merged), access.appliesTo, access.sensitivity, ownerId, existing.memoryId, existing.revision);
-      store.db.prepare(`INSERT OR IGNORE INTO relations (owner_id, from_kind, from_id, type, to_kind, to_id, created_at) VALUES (?, 'memory', ?, 'evidenced_by', 'event', ?, ?)`)
-        .run(ownerId, existing.memoryId, event.eventId, nowIso);
-      if (accessChanged) {
-        store.db.prepare('DELETE FROM memories_fts WHERE owner_id = ? AND memory_id = ? AND revision = ?')
-          .run(ownerId, existing.memoryId, existing.revision);
-        store.db.prepare('INSERT INTO memories_fts (memory_id, revision, owner_id, applies_to, tokens) VALUES (?, ?, ?, ?, ?)')
-          .run(existing.memoryId, existing.revision, ownerId, access.appliesTo, tokenizeForFts(`${existing.subject} ${existing.value}`));
-        const reclassSeq = store.nextSeq(ownerId);
-        store.recordChange(ownerId, reclassSeq, 'memory', existing.memoryId, 'memory_reclassified', existing.revision, null, nowIso);
-        store.enqueueJob(ownerId, 'memory', existing.memoryId, existing.revision, 'regenerate_memory', nowIso);
-      }
-      summary.deduplicated += 1;
-      continue;
-    }
-    if (
-      (existing.basis === 'user_explicit' || existing.basis === 'verified_receipt')
-      && cand.basis === 'model_inferred'
-    ) {
-      insertCognitionProposal(
-        store, ownerId, event, cand, 'shadow_conflict', 'cannot_override_explicit_memory', existing.memoryId, nowIso
-      );
-      summary.skipped += 1;
-      summary.deferred = (summary.deferred ?? 0) + 1;
-      continue;
-    }
-    const evolved = writers.correct(store, ownerId, {
-      memoryId: existing.memoryId,
-      expectedRevision: existing.revision,
-      value: cand.value,
-      subject: cand.subject,
-      appliesTo: cand.appliesTo,
-      sensitivity: cand.sensitivity,
-      basis: cand.basis,
-      effectiveFrom: cand.validFrom,
-      generatorVersion: cand.generatorVersion,
-      sourceEventIds: [event.eventId],
-      artifactIds: cand.artifactIds,
-      metadata: candMeta,
-    });
-    store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)')
-      .run(ownerId, 'memory_auto_evolved', JSON.stringify({ memoryId: evolved.memoryId, fromRev: existing.revision, toRev: evolved.revision, eventId: event.eventId }), nowIso);
-    summary.evolved += 1;
+
+    consolidateExistingMemoryBitemporal(store, ownerId, event, cand, existing, writers, summary, nowIso);
   }
   return summary;
 }

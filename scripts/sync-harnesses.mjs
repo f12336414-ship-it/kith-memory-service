@@ -8,6 +8,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const MAX_BATCH = 50;
+const MAX_CHECK_BATCH = 500;
 const BOILERPLATE_BLOCK_RE = /<(?:environment_context|INSTRUCTIONS|permissions instructions|collaboration_mode|skills_instructions|user_instructions)>[\s\S]*?<\/(?:environment_context|INSTRUCTIONS|permissions instructions|collaboration_mode|skills_instructions|user_instructions)>/gi;
 const ENV_CONTEXT_RE = /<environment_context>([\s\S]*?)<\/environment_context>/gi;
 const MANAGED_ACP_HOME_RE = /(?:^|[\\/])runtime[\\/]acp-homes(?:[\\/]|$)/i;
@@ -452,6 +453,102 @@ async function postBatch(baseUrl, token, sourceId, events) {
   return res.json();
 }
 
+function normalizeLineage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const datasetId = nonEmptyStr(raw.datasetId ?? raw.dataset_id);
+  const generationId = nonEmptyStr(raw.generationId ?? raw.generation_id);
+  const epoch = Number(raw.epoch);
+  const committedSeq = Number(raw.committedSeq ?? raw.committed_seq ?? 0);
+  if (!datasetId || !generationId || !Number.isInteger(epoch) || epoch < 1 || !Number.isInteger(committedSeq) || committedSeq < 0) {
+    return null;
+  }
+  return { datasetId, epoch, generationId, committedSeq };
+}
+
+function readPriorLineage(state) {
+  return normalizeLineage(state.lineage) ?? normalizeLineage(state);
+}
+
+async function fetchHealthLineage(baseUrl, token) {
+  const res = await fetch(`${baseUrl.replace(/\/$/, '')}/v1/health`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`health HTTP ${res.status}: ${body.slice(0, 200)}`);
+  }
+  const data = await res.json();
+  const lineage = normalizeLineage(data);
+  if (!lineage) throw new Error('Target /v1/health did not return valid lineage metadata');
+  return lineage;
+}
+
+async function checkTargetEvents(baseUrl, token, sourceId, events) {
+  const present = [];
+  const tombstoned = [];
+  const missing = [];
+  let latestLineage = null;
+  for (let i = 0; i < events.length; i += MAX_CHECK_BATCH) {
+    const chunk = events.slice(i, i + MAX_CHECK_BATCH);
+    const items = chunk.map((ev) => ({
+      sourceEventId: ev.sourceEventId,
+      kind: ev.kind,
+      actor: ev.actor,
+      body: ev.body,
+      occurredAt: ev.occurredAt,
+      ...(ev.context?.conversationId ? { conversationId: ev.context.conversationId } : {}),
+      ...(ev.context?.turnId ? { turnId: ev.context.turnId } : {}),
+      ...(ev.context?.originMessageId ? { originMessageId: ev.context.originMessageId } : {}),
+    }));
+    const res = await fetch(`${baseUrl.replace(/\/$/, '')}/v1/sync/check-events`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sourceId, items }),
+    });
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`sync/check-events HTTP ${res.status}: ${body.slice(0, 200)}`);
+    }
+    const data = await res.json();
+    latestLineage = normalizeLineage(data) ?? latestLineage;
+    if (Array.isArray(data.present)) present.push(...data.present);
+    if (Array.isArray(data.tombstoned)) tombstoned.push(...data.tombstoned);
+    if (Array.isArray(data.missing)) missing.push(...data.missing);
+  }
+  return {
+    present: [...new Set(present)],
+    tombstoned: [...new Set(tombstoned)],
+    missing: [...new Set(missing)],
+    lineage: latestLineage,
+  };
+}
+
+function scanAllFilesForReconcile(target, projectFilter) {
+  const scannedFiles = [];
+  const allEvents = [];
+  let skippedManagedSessions = 0;
+  for (const f of target.files) {
+    const fHash = firstLineHash(f.path);
+    const parsed = target.harness === 'agy'
+      ? parseAgyTranscriptFile(f.path, f.convId, 0)
+      : parseCodexSessionFile(f.path, 0);
+    if (projectFilter) {
+      const needle = projectFilter.toLowerCase();
+      const hay = `${parsed.sessionCwd ?? ''} ${f.path}`.toLowerCase();
+      if (!hay.includes(needle)) continue;
+    }
+    if (parsed.skippedManaged) {
+      skippedManagedSessions += 1;
+      scannedFiles.push({ file: f, fHash, parsed, skippedManaged: true });
+      continue;
+    }
+    scannedFiles.push({ file: f, fHash, parsed, skippedManaged: false });
+    allEvents.push(...parsed.events);
+  }
+  return { scannedFiles, allEvents, skippedManagedSessions };
+}
+
 function replacePendingConflictsForFile(state, filePath, freshConflicts) {
   const prevByEventId = new Map();
   const kept = [];
@@ -466,6 +563,85 @@ function replacePendingConflictsForFile(state, filePath, freshConflicts) {
   state.pendingConflicts = kept;
 }
 
+async function sendEventsForFile({ harness, filePath, events, eventLines, startLine, state, baseUrl, token, sourceId }) {
+  let sent = 0;
+  let inserted = 0;
+  let deduplicated = 0;
+  let conflicts = 0;
+  let tombstoned = 0;
+  let missingArtifact = 0;
+  let errors = 0;
+  let contiguousLine = startLine;
+  let prefixBroken = false;
+  let latestLineage = null;
+  const fileNewConflicts = [];
+  const nowIso = new Date().toISOString();
+
+  if (events.length > 0) {
+    if (!token) throw new Error(`Missing token for ${harness}`);
+    for (let i = 0; i < events.length; i += MAX_BATCH) {
+      if (prefixBroken) break;
+      const batch = events.slice(i, i + MAX_BATCH);
+      const batchLines = eventLines.slice(i, i + MAX_BATCH);
+      let r;
+      try {
+        r = await postBatch(baseUrl, token, sourceId, batch);
+      } catch (err) {
+        errors += 1;
+        prefixBroken = true;
+        fileNewConflicts.push({
+          harness, file: filePath, sourceEventId: batch[0].sourceEventId,
+          line: batchLines[0], status: 'error',
+          reason: err instanceof Error ? err.message : String(err), detectedAt: nowIso,
+        });
+        break;
+      }
+      latestLineage = normalizeLineage(r) ?? latestLineage;
+      sent += batch.length;
+      const resultRows = Array.isArray(r.results) ? r.results : [];
+      for (let k = 0; k < batch.length; k += 1) {
+        const reqEv = batch[k];
+        const item = resultRows[k]?.sourceEventId === reqEv.sourceEventId
+          ? resultRows[k]
+          : resultRows.find((row) => row?.sourceEventId === reqEv.sourceEventId);
+        const status = item?.status;
+        if (status === 'inserted' || status === 'deduplicated' || status === 'tombstoned') {
+          if (status === 'inserted') inserted += 1;
+          else if (status === 'deduplicated') deduplicated += 1;
+          else tombstoned += 1;
+          if (!prefixBroken) contiguousLine = batchLines[k];
+        } else if (status === 'conflict') {
+          conflicts += 1;
+          prefixBroken = true;
+          fileNewConflicts.push({
+            harness, file: filePath, sourceEventId: reqEv.sourceEventId,
+            line: batchLines[k], status: 'conflict',
+            reason: item?.error ?? 'Same source_event_id with different content', detectedAt: nowIso,
+          });
+        } else if (status === 'missing_artifact') {
+          missingArtifact += 1;
+          prefixBroken = true;
+          fileNewConflicts.push({
+            harness, file: filePath, sourceEventId: reqEv.sourceEventId,
+            line: batchLines[k], status: 'missing_artifact',
+            reason: item?.error ?? 'Referenced artifact missing', detectedAt: nowIso,
+          });
+        } else {
+          errors += 1;
+          prefixBroken = true;
+          fileNewConflicts.push({
+            harness, file: filePath, sourceEventId: reqEv.sourceEventId,
+            line: batchLines[k], status: 'missing_receipt',
+            reason: item?.error ?? 'Missing or invalid server acknowledgement', detectedAt: nowIso,
+          });
+        }
+      }
+    }
+  }
+  replacePendingConflictsForFile(state, filePath, fileNewConflicts);
+  return { sent, inserted, deduplicated, conflicts, tombstoned, missingArtifact, errors, contiguousLine, prefixBroken, fileNewConflicts, latestLineage };
+}
+
 async function syncTarget({ harness, files, state, stateFile, dryRun, baseUrl, token, sourceId, maxEvents, projectFilter }) {
   const stateFiles = state.files;
   let discovered = 0;
@@ -478,6 +654,7 @@ async function syncTarget({ harness, files, state, stateFile, dryRun, baseUrl, t
   let errors = 0;
   let filesScanned = 0;
   let skippedManagedSessions = 0;
+  let latestLineage = null;
 
   for (const f of files) {
     if (maxEvents !== undefined && discovered >= maxEvents) break;
@@ -535,97 +712,24 @@ async function syncTarget({ harness, files, state, stateFile, dryRun, baseUrl, t
       continue;
     }
 
-    let contiguousLine = startLine;
-    let prefixBroken = false;
-    const fileNewConflicts = [];
-    const nowIso = new Date().toISOString();
+    const res = await sendEventsForFile({ harness, filePath: f.path, events, eventLines, startLine, state, baseUrl, token, sourceId });
+    sent += res.sent;
+    inserted += res.inserted;
+    deduplicated += res.deduplicated;
+    conflicts += res.conflicts;
+    tombstoned += res.tombstoned;
+    missingArtifact += res.missingArtifact;
+    errors += res.errors;
+    if (res.latestLineage) latestLineage = res.latestLineage;
 
-    if (events.length > 0) {
-      if (!token) throw new Error(`Missing token for ${harness}`);
-      for (let i = 0; i < events.length; i += MAX_BATCH) {
-        if (prefixBroken) break;
-        const batch = events.slice(i, i + MAX_BATCH);
-        const batchLines = eventLines.slice(i, i + MAX_BATCH);
-        let r;
-        try {
-          r = await postBatch(baseUrl, token, sourceId, batch);
-        } catch (err) {
-          errors += 1;
-          prefixBroken = true;
-          fileNewConflicts.push({
-            harness,
-            file: f.path,
-            sourceEventId: batch[0].sourceEventId,
-            line: batchLines[0],
-            status: 'error',
-            reason: err instanceof Error ? err.message : String(err),
-            detectedAt: nowIso,
-          });
-          break;
-        }
-        sent += batch.length;
-        const resultRows = Array.isArray(r.results) ? r.results : [];
-        for (let k = 0; k < batch.length; k += 1) {
-          const reqEv = batch[k];
-          const item = resultRows[k]?.sourceEventId === reqEv.sourceEventId
-            ? resultRows[k]
-            : resultRows.find((row) => row?.sourceEventId === reqEv.sourceEventId);
-          const status = item?.status;
-          if (status === 'inserted' || status === 'deduplicated' || status === 'tombstoned') {
-            if (status === 'inserted') inserted += 1;
-            else if (status === 'deduplicated') deduplicated += 1;
-            else tombstoned += 1;
-            if (!prefixBroken) contiguousLine = batchLines[k];
-          } else if (status === 'conflict') {
-            conflicts += 1;
-            prefixBroken = true;
-            fileNewConflicts.push({
-              harness,
-              file: f.path,
-              sourceEventId: reqEv.sourceEventId,
-              line: batchLines[k],
-              status: 'conflict',
-              reason: item?.error ?? 'Same source_event_id with different content',
-              detectedAt: nowIso,
-            });
-          } else if (status === 'missing_artifact') {
-            missingArtifact += 1;
-            prefixBroken = true;
-            fileNewConflicts.push({
-              harness,
-              file: f.path,
-              sourceEventId: reqEv.sourceEventId,
-              line: batchLines[k],
-              status: 'missing_artifact',
-              reason: item?.error ?? 'Referenced artifact missing',
-              detectedAt: nowIso,
-            });
-          } else {
-            errors += 1;
-            prefixBroken = true;
-            fileNewConflicts.push({
-              harness,
-              file: f.path,
-              sourceEventId: reqEv.sourceEventId,
-              line: batchLines[k],
-              status: 'missing_receipt',
-              reason: item?.error ?? 'Missing or invalid server acknowledgement',
-              detectedAt: nowIso,
-            });
-          }
-        }
-      }
-    }
-
-    replacePendingConflictsForFile(state, f.path, fileNewConflicts);
     const hasTrailingIncomplete = parsed.lastParsedLine < parsed.totalLines;
-    const syncedLines = prefixBroken
-      ? contiguousLine
+    const syncedLines = res.prefixBroken
+      ? res.contiguousLine
       : (truncated
         ? (eventLines.length > 0 ? eventLines[eventLines.length - 1] : startLine)
         : parsed.lastParsedLine);
-    const hasPendingConflicts = fileNewConflicts.length > 0;
-    const partial = prefixBroken || truncated || hasTrailingIncomplete || hasPendingConflicts;
+    const hasPendingConflicts = res.fileNewConflicts.length > 0;
+    const partial = res.prefixBroken || truncated || hasTrailingIncomplete || hasPendingConflicts;
     stateFiles[f.path] = {
       mtimeMs: f.mtimeMs, size: f.size, ino: f.ino, firstLineHash: fHash,
       syncedLines, partial, hasPendingConflicts,
@@ -636,8 +740,230 @@ async function syncTarget({ harness, files, state, stateFile, dryRun, baseUrl, t
 
   return {
     harness, filesTotal: files.length, filesScanned, skippedManagedSessions, discovered, sent,
-    inserted, deduplicated, conflicts, tombstoned, missingArtifact, errors,
+    inserted, deduplicated, conflicts, tombstoned, missingArtifact, errors, latestLineage,
   };
+}
+
+async function runDivergenceFlow({
+  targets, state, stateFile, dryRun, baseUrl, projectFilter,
+  previousLineage, currentLineage, reconcileCatchup, acceptRollback, harness,
+}) {
+  const perHarness = [];
+  const allPresent = [];
+  const allTombstoned = [];
+  const allMissing = [];
+  const scannedByHarness = [];
+
+  for (const t of targets) {
+    if (!t.token) throw new Error(`Missing token for ${t.harness}`);
+    const scan = scanAllFilesForReconcile(t, projectFilter);
+    const checked = await checkTargetEvents(baseUrl, t.token, t.sourceId, scan.allEvents);
+    allPresent.push(...checked.present);
+    allTombstoned.push(...checked.tombstoned);
+    allMissing.push(...checked.missing);
+    perHarness.push({
+      harness: t.harness,
+      sourceId: t.sourceId,
+      filesTotal: t.files.length,
+      filesScanned: scan.scannedFiles.filter((s) => !s.skippedManaged).length,
+      skippedManagedSessions: scan.skippedManagedSessions,
+      presentCount: checked.present.length,
+      tombstonedCount: checked.tombstoned.length,
+      missingCount: checked.missing.length,
+    });
+    scannedByHarness.push({ target: t, scan, checked });
+  }
+
+  const presentCount = allPresent.length;
+  const tombstonedCount = allTombstoned.length;
+  const missingCount = allMissing.length;
+
+  if (!reconcileCatchup && !acceptRollback) {
+    console.log(JSON.stringify({
+      ok: false,
+      status: 'lineage_diverged',
+      dryRun,
+      baseUrl,
+      previousLineage,
+      currentLineage,
+      presentCount,
+      tombstonedCount,
+      missingCount,
+      present: allPresent,
+      tombstoned: allTombstoned,
+      missing: allMissing,
+      perHarness,
+      message: 'Target lineage diverged (restore or rollback detected). Re-run with --reconcile-catchup --apply or --accept-rollback --apply.',
+    }, null, 2));
+    process.exitCode = 4;
+    return;
+  }
+
+  if (acceptRollback) {
+    if (dryRun) {
+      console.log(JSON.stringify({
+        ok: true,
+        status: 'accept_rollback_preview',
+        dryRun: true,
+        baseUrl,
+        previousLineage,
+        currentLineage,
+        presentCount,
+        tombstonedCount,
+        missingCount,
+        skippedMissingCount: missingCount,
+        perHarness,
+      }, null, 2));
+      return;
+    }
+    for (const { scan } of scannedByHarness) {
+      for (const entry of scan.scannedFiles) {
+        replacePendingConflictsForFile(state, entry.file.path, []);
+        state.files[entry.file.path] = {
+          mtimeMs: entry.file.mtimeMs,
+          size: entry.file.size,
+          ino: entry.file.ino,
+          firstLineHash: entry.fHash,
+          syncedLines: entry.skippedManaged ? entry.parsed.totalLines : entry.parsed.lastParsedLine,
+          partial: false,
+          hasPendingConflicts: false,
+          ...(entry.skippedManaged ? { skippedManaged: true } : {}),
+        };
+      }
+    }
+    state.pendingConflicts = state.pendingConflicts.filter((c) => harness !== 'all' && c.harness !== harness);
+    const rollbackAcceptedAt = new Date().toISOString();
+    state.version = 3;
+    state.lineage = currentLineage;
+    state.rollbackAcceptedAt = rollbackAcceptedAt;
+    state.skippedMissingCount = missingCount;
+    writeJsonAtomic(stateFile, state);
+    console.log(JSON.stringify({
+      ok: true,
+      status: 'rollback_accepted',
+      dryRun: false,
+      baseUrl,
+      previousLineage,
+      currentLineage,
+      rollbackAcceptedAt,
+      skippedMissingCount: missingCount,
+      presentCount,
+      tombstonedCount,
+      missingCount,
+      pendingConflicts: [],
+      results: [],
+    }, null, 2));
+    return;
+  }
+
+  if (dryRun) {
+    console.log(JSON.stringify({
+      ok: true,
+      status: 'reconcile_catchup_preview',
+      dryRun: true,
+      baseUrl,
+      previousLineage,
+      currentLineage,
+      presentCount,
+      tombstonedCount,
+      missingCount,
+      missing: allMissing,
+      tombstoned: allTombstoned,
+      present: allPresent,
+      perHarness,
+    }, null, 2));
+    return;
+  }
+
+  const results = [];
+  let finalLineage = currentLineage;
+  for (const { target, scan, checked } of scannedByHarness) {
+    const missingSet = new Set(checked.missing);
+    let discovered = 0;
+    let sent = 0;
+    let inserted = 0;
+    let deduplicated = 0;
+    let conflicts = 0;
+    let tombstoned = checked.tombstoned.length;
+    let missingArtifact = 0;
+    let errors = 0;
+    let filesScanned = 0;
+
+    for (const entry of scan.scannedFiles) {
+      if (entry.skippedManaged) {
+        replacePendingConflictsForFile(state, entry.file.path, []);
+        state.files[entry.file.path] = {
+          mtimeMs: entry.file.mtimeMs, size: entry.file.size, ino: entry.file.ino, firstLineHash: entry.fHash,
+          syncedLines: entry.parsed.totalLines, partial: false, hasPendingConflicts: false, skippedManaged: true,
+        };
+        continue;
+      }
+      filesScanned += 1;
+      const toReplay = [];
+      const toReplayLines = [];
+      for (let i = 0; i < entry.parsed.events.length; i += 1) {
+        if (missingSet.has(entry.parsed.events[i].sourceEventId)) {
+          toReplay.push(entry.parsed.events[i]);
+          toReplayLines.push(entry.parsed.eventLines[i]);
+        }
+      }
+      discovered += toReplay.length;
+      const res = await sendEventsForFile({
+        harness: target.harness, filePath: entry.file.path, events: toReplay, eventLines: toReplayLines,
+        startLine: 0, state, baseUrl, token: target.token, sourceId: target.sourceId,
+      });
+      sent += res.sent;
+      inserted += res.inserted;
+      deduplicated += res.deduplicated;
+      conflicts += res.conflicts;
+      tombstoned += res.tombstoned;
+      missingArtifact += res.missingArtifact;
+      errors += res.errors;
+      if (res.latestLineage) finalLineage = res.latestLineage;
+
+      const hasTrailingIncomplete = entry.parsed.lastParsedLine < entry.parsed.totalLines;
+      const hasPendingConflicts = res.fileNewConflicts.length > 0;
+      const syncedLines = res.prefixBroken ? res.contiguousLine : entry.parsed.lastParsedLine;
+      state.files[entry.file.path] = {
+        mtimeMs: entry.file.mtimeMs, size: entry.file.size, ino: entry.file.ino, firstLineHash: entry.fHash,
+        syncedLines, partial: res.prefixBroken || hasTrailingIncomplete || hasPendingConflicts, hasPendingConflicts,
+      };
+      if (stateFile) writeJsonAtomic(stateFile, state);
+    }
+
+    results.push({
+      harness: target.harness, filesTotal: target.files.length, filesScanned,
+      skippedManagedSessions: scan.skippedManagedSessions, discovered, sent,
+      inserted, deduplicated, conflicts, tombstoned, missingArtifact, errors,
+    });
+  }
+
+  const activePending = state.pendingConflicts.filter((c) => harness === 'all' || c.harness === harness);
+  const totalConflicts = results.reduce((s, r) => s + r.conflicts, 0);
+  const totalMissingArt = results.reduce((s, r) => s + r.missingArtifact, 0);
+  const totalErrors = results.reduce((s, r) => s + r.errors, 0);
+  const ok = totalConflicts === 0 && totalMissingArt === 0 && totalErrors === 0 && activePending.length === 0;
+  if (ok) {
+    const primaryTok = targets.find((t) => t.token)?.token;
+    if (primaryTok) finalLineage = await fetchHealthLineage(baseUrl, primaryTok);
+    state.version = 3;
+    state.lineage = finalLineage;
+    writeJsonAtomic(stateFile, state);
+  }
+  console.log(JSON.stringify({
+    ok,
+    status: ok ? 'reconciled_catchup' : 'reconcile_catchup_failed',
+    dryRun: false,
+    baseUrl,
+    previousLineage,
+    currentLineage: finalLineage,
+    presentCount,
+    tombstonedCount,
+    missingCount,
+    pendingConflicts: activePending,
+    results,
+  }, null, 2));
+  if (!ok) process.exitCode = 2;
 }
 
 async function main() {
@@ -650,6 +976,11 @@ async function main() {
   const explicitDryRun = args.includes('--dry-run');
   if (apply && explicitDryRun) {
     throw new Error('Cannot combine --apply and --dry-run');
+  }
+  const reconcileCatchup = args.includes('--reconcile-catchup');
+  const acceptRollback = args.includes('--accept-rollback');
+  if (reconcileCatchup && acceptRollback) {
+    throw new Error('Cannot combine --reconcile-catchup and --accept-rollback');
   }
   const dryRun = !apply;
   const baseUrl = flagValue(args, '--base-url') ?? 'http://127.0.0.1:3195';
@@ -673,29 +1004,82 @@ async function main() {
 
   const state = fs.existsSync(stateFile)
     ? JSON.parse(fs.readFileSync(stateFile, 'utf8'))
-    : { version: 2, files: {}, pendingConflicts: [] };
-  state.version = 2;
+    : { version: 3, files: {}, pendingConflicts: [], lineage: null };
+  const previousLineage = readPriorLineage(state);
   if (!state.files || typeof state.files !== 'object') state.files = {};
   if (!Array.isArray(state.pendingConflicts)) state.pendingConflicts = [];
 
-  const summary = { ok: true, dryRun, baseUrl, pendingConflicts: [], results: [] };
+  const targets = [];
   if (harness === 'agy' || harness === 'all') {
-    const agyFiles = collectAgyFiles(flagValue(args, '--agy-root') ?? path.join(os.homedir(), '.gemini', 'antigravity', 'brain'), sinceMs);
-    const token = dryRun ? undefined : loadEnvValue(envFile, 'MEMORY_CLIENT_AGY_TOKEN');
-    summary.results.push(await syncTarget({
-      harness: 'agy', files: agyFiles, state, stateFile,
-      dryRun, baseUrl, token, sourceId: 'agy_local', maxEvents, projectFilter,
-    }));
+    targets.push({
+      harness: 'agy',
+      sourceId: 'agy_local',
+      files: collectAgyFiles(flagValue(args, '--agy-root') ?? path.join(os.homedir(), '.gemini', 'antigravity', 'brain'), sinceMs),
+      token: loadEnvValue(envFile, 'MEMORY_CLIENT_AGY_TOKEN'),
+    });
   }
   if (harness === 'codex' || harness === 'all') {
-    const codexFiles = collectCodexFiles(flagValue(args, '--codex-root') ?? path.join(os.homedir(), '.codex', 'sessions'), sinceMs);
-    const token = dryRun ? undefined : loadEnvValue(envFile, 'MEMORY_CLIENT_CODEX_TOKEN');
-    summary.results.push(await syncTarget({
-      harness: 'codex', files: codexFiles, state, stateFile,
-      dryRun, baseUrl, token, sourceId: 'codex_local', maxEvents, projectFilter,
-    }));
+    targets.push({
+      harness: 'codex',
+      sourceId: 'codex_local',
+      files: collectCodexFiles(flagValue(args, '--codex-root') ?? path.join(os.homedir(), '.codex', 'sessions'), sinceMs),
+      token: loadEnvValue(envFile, 'MEMORY_CLIENT_CODEX_TOKEN'),
+    });
   }
-  if (!dryRun) writeJsonAtomic(stateFile, state);
+
+  const primaryToken = targets.find((t) => t.token)?.token;
+  const shouldCheckHealth = !dryRun || reconcileCatchup || acceptRollback || Boolean(previousLineage && primaryToken);
+  let currentLineage = null;
+  if (shouldCheckHealth) {
+    if (!primaryToken) {
+      throw new Error(`Missing token for ${harness}`);
+    }
+    currentLineage = await fetchHealthLineage(baseUrl, primaryToken);
+    if (previousLineage && currentLineage.datasetId !== previousLineage.datasetId) {
+      console.log(JSON.stringify({
+        ok: false,
+        status: 'dataset_mismatch',
+        dryRun,
+        baseUrl,
+        previousLineage,
+        currentLineage,
+        error: `Target datasetId (${currentLineage.datasetId}) does not match prior state (${previousLineage.datasetId}); refusing automatic replay.`,
+      }, null, 2));
+      process.exitCode = 3;
+      return;
+    }
+    const diverged = Boolean(
+      previousLineage && (
+        currentLineage.epoch !== previousLineage.epoch
+        || currentLineage.generationId !== previousLineage.generationId
+        || currentLineage.committedSeq < previousLineage.committedSeq
+      )
+    );
+    if (diverged || reconcileCatchup || acceptRollback) {
+      await runDivergenceFlow({
+        targets, state, stateFile, dryRun, baseUrl, projectFilter,
+        previousLineage, currentLineage, reconcileCatchup, acceptRollback, harness,
+      });
+      return;
+    }
+  }
+
+  const summary = { ok: true, dryRun, baseUrl, pendingConflicts: [], results: [] };
+  let finalLineage = currentLineage;
+  for (const t of targets) {
+    const { latestLineage, ...targetSummary } = await syncTarget({
+      harness: t.harness, files: t.files, state, stateFile,
+      dryRun, baseUrl, token: dryRun ? undefined : t.token, sourceId: t.sourceId, maxEvents, projectFilter,
+    });
+    if (latestLineage) finalLineage = latestLineage;
+    summary.results.push(targetSummary);
+  }
+  if (!dryRun) {
+    state.version = 3;
+    if (finalLineage) state.lineage = finalLineage;
+    writeJsonAtomic(stateFile, state);
+  }
+  if (finalLineage) summary.lineage = finalLineage;
 
   const activePending = state.pendingConflicts.filter((c) => harness === 'all' || c.harness === harness);
   const totalConflicts = summary.results.reduce((s, r) => s + r.conflicts, 0);

@@ -14,6 +14,7 @@ import { type CognitionHealthStatus, handleAuxiliaryRoute, readJsonBody, sendJso
 import { parseIngestMode, parseIntParam, validateSyncEvent } from './server-sync.js';
 import { type SidecarEngineAdapter, SidecarTelemetryTracker } from './sidecar.js';
 import type { MemoryCoreStore } from './store.js';
+import { handleSyncCheckEventsRoute } from './sync-check-routes.js';
 import {
   type ArtifactInput,
   type AuthContext,
@@ -102,6 +103,7 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
       const p = url.pathname;
 
       if (await handleDelegationRoute(method, url, req, res, auth, delegation)) return;
+      if (await handleSyncCheckEventsRoute(method, url, req, res, auth, store)) return;
       if (await handleAuxiliaryRoute(method, url, req, res, auth, auxDeps)) return;
 
       if (method === 'PUT' && p.startsWith('/v1/blobs/')) {

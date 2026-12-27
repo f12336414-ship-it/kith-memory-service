@@ -6,14 +6,15 @@ import { bindEventArtifactDigestsInTx, validateEventArtifactDigestsInTx } from '
 import { materializeConstraintsInTx } from './constraints.js';
 import { bumpDatasetEpoch, type DatasetInfo, getDatasetInfo } from './dataset-lineage.js';
 import { isDirectiveEvent } from './directives.js';
-import { eventKeyHash, findCanonicalDuplicateInTx, isEventTombstonedInTx } from './event-identity.js';
+import { computeEventContentHash, resolveEventDedupInTx } from './event-dedup.js';
+import { eventKeyHash, isEventTombstonedInTx } from './event-identity.js';
 import {
   getIdentity, type IdentityInput, type IdentityListFilter, type IdentityRecord,
   listIdentities, mergeIdentity, resolveCanonicalIdentityId, splitIdentity, upsertIdentity,
 } from './identities.js';
 import { initDatabase } from './schema.js';
 import { canEventMaterializeConstraint } from './provenance-policy.js';
-import { sha256Hex, stableStringify, tokenizeForFts } from './tokenizer.js';
+import { tokenizeForFts } from './tokenizer.js';
 import { correctMemoryInTx, createMemoryInTx, forgetSourceInTx, withdrawMemoryInTx } from './store-mutations.js';
 import { EVENT_CONTEXT_COLS, mapArtifactRow, mapChangeRow, mapEventRow, mapMemoryRow } from './row-mappers.js';
 import {
@@ -145,46 +146,14 @@ export class MemoryCoreStore {
       const now = new Date().toISOString();
       const expiresAt = new Date(Date.now() + pendingTtlMs).toISOString();
       const results: AppendEventResult[] = [];
-      const dedupWithArtifacts = (sourceEventId: string, eventId: string, existingSeq: number, digests?: readonly string[]): AppendEventResult => {
-        const valErr = validateEventArtifactDigestsInTx(this, ownerId, digests);
-        if (valErr) return { sourceEventId, status: 'missing_artifact', eventId, error: valErr };
-        const { error: bindErr, boundArtifactIds } = bindEventArtifactDigestsInTx(this, ownerId, eventId, digests, now);
-        if (bindErr) return { sourceEventId, status: 'missing_artifact', eventId, error: bindErr };
-        if (boundArtifactIds.length > 0) {
-          const attachSeq = this.nextSeq(ownerId);
-          this.recordChange(ownerId, attachSeq, 'event', eventId, 'event_artifacts_attached', null, null, now);
-          this.enqueueJob(ownerId, 'event', eventId, null, 'index_event', now);
-          return { sourceEventId, status: 'deduplicated', eventId, seq: attachSeq };
-        }
-        return { sourceEventId, status: 'deduplicated', eventId, seq: existingSeq };
-      };
       for (let i = 0; i < items.length; i += 1) {
         const item = items[i];
         if (isEventTombstonedInTx(this.db, ownerId, sourceId, item)) {
           results.push({ sourceEventId: item.sourceEventId, status: 'tombstoned' }); continue;
         }
-        const contentHash = sha256Hex(stableStringify({
-          kind: item.kind, actor: item.actor, body: item.body, occurredAt: item.occurredAt,
-          context: item.context ?? null, metadata: item.metadata ?? null,
-          ...(item.sensitivity !== undefined ? { sensitivity: normalizedSens[i] } : {}),
-          ...(item.extensions !== undefined ? { extensions: item.extensions } : {}),
-          ...(item.criticalExtensions !== undefined ? { criticalExtensions: item.criticalExtensions } : {}),
-        }));
-        const existing = this.db.prepare('SELECT event_id, content_hash, seq FROM events WHERE owner_id = ? AND source_id = ? AND source_event_id = ?')
-          .get(ownerId, sourceId, item.sourceEventId) as { event_id: string; content_hash: string; seq: number } | undefined;
-        if (existing) {
-          if (existing.content_hash !== contentHash) {
-            results.push({ sourceEventId: item.sourceEventId, status: 'conflict', eventId: existing.event_id, error: 'Same source_event_id with different content' });
-          } else {
-            results.push(dedupWithArtifacts(item.sourceEventId, existing.event_id, Number(existing.seq), item.artifactDigests));
-          }
-          continue;
-        }
-        const canonicalDup = findCanonicalDuplicateInTx(this.db, ownerId, item);
-        if (canonicalDup) {
-          results.push(dedupWithArtifacts(item.sourceEventId, canonicalDup.event_id, canonicalDup.seq, item.artifactDigests));
-          continue;
-        }
+        const contentHash = computeEventContentHash(item, item.sensitivity !== undefined ? normalizedSens[i] : undefined);
+        const dedupRes = resolveEventDedupInTx(this, ownerId, sourceId, item, normalizedSens[i], contentHash, now);
+        if (dedupRes) { results.push(dedupRes); continue; }
         const artErr = validateEventArtifactDigestsInTx(this, ownerId, item.artifactDigests);
         if (artErr) { results.push({ sourceEventId: item.sourceEventId, status: 'missing_artifact', error: artErr }); continue; }
         const eventId = `evt_${randomUUID()}`;
@@ -292,7 +261,7 @@ export class MemoryCoreStore {
   getMemoryById(ownerId: string, memoryId: string, revision?: number): MemoryRecord | null {
     const row = revision !== undefined
       ? this.db.prepare('SELECT * FROM memories WHERE owner_id = ? AND memory_id = ? AND revision = ?').get(ownerId, memoryId, revision)
-      : this.db.prepare('SELECT * FROM memories WHERE owner_id = ? AND memory_id = ? ORDER BY revision DESC LIMIT 1').get(ownerId, memoryId);
+      : this.db.prepare(`SELECT * FROM memories WHERE owner_id = ? AND memory_id = ? ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, valid_from DESC, revision DESC LIMIT 1`).get(ownerId, memoryId);
     return row ? mapMemoryRow(row as Record<string, unknown>) : null;
   }
 }

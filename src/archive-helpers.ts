@@ -178,9 +178,13 @@ export function assertNoForgetLeaks(
   tombstones: ReadonlyArray<Record<string, unknown>>
 ): void {
   const tombSet = new Set(tombstones.map((t) => `${t.owner_id}|${t.key_hash}`));
+  const deletedEventKeys = new Set<string>();
   for (const ev of events) {
-    if (ev.deleted_at && (ev.body !== null || ev.metadata_json !== null || ev.extensions_json !== null || ev.critical_extensions_json !== null)) {
-      throw new MemoryError('FORGET_LEAK_DETECTED', `Deleted event ${ev.event_id} retains body, metadata_json, or extensions`, 500);
+    if (ev.deleted_at) {
+      deletedEventKeys.add(`${ev.owner_id}|${ev.event_id}`);
+      if (ev.body !== null || ev.metadata_json !== null || ev.extensions_json !== null || ev.critical_extensions_json !== null) {
+        throw new MemoryError('FORGET_LEAK_DETECTED', `Deleted event ${ev.event_id} retains body, metadata_json, or extensions`, 500);
+      }
     }
   }
   for (const m of memories) {
@@ -189,6 +193,15 @@ export function assertNoForgetLeaks(
     const isForgotten = m.status === 'withdrawn' && (m.value === '[deleted]' || tombSet.has(tombKey) || tombSet.has(revKey));
     if (isForgotten && (m.value !== '[deleted]' || m.metadata_json !== null || m.extensions_json !== null || m.critical_extensions_json !== null)) {
       throw new MemoryError('FORGET_LEAK_DETECTED', `Forgotten memory ${m.memory_id}@r${m.revision} retains value, metadata_json, or extensions`, 500);
+    }
+    if (m.status === 'quarantined' && (m.value !== '[quarantined]' || m.metadata_json !== null || m.extensions_json !== null || m.critical_extensions_json !== null)) {
+      throw new MemoryError('FORGET_LEAK_DETECTED', `Quarantined memory ${m.memory_id}@r${m.revision} retains value, metadata_json, or extensions`, 500);
+    }
+    if (m.status !== 'withdrawn' && typeof m.source_event_ids_json === 'string') {
+      const srcIds = JSON.parse(m.source_event_ids_json) as string[];
+      if (srcIds.some((eid) => deletedEventKeys.has(`${m.owner_id}|${eid}`))) {
+        throw new MemoryError('FORGET_LEAK_DETECTED', `Memory ${m.memory_id}@r${m.revision} references deleted event`, 500);
+      }
     }
   }
   for (const art of artifacts) {

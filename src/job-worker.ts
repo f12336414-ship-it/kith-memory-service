@@ -4,7 +4,7 @@ import type { CognitionMode } from './cognition-types.js';
 import type { EngineEgressPolicy } from './egress-policy.js';
 import { commitEventExtractionInTx } from './extractor-consolidate.js';
 import type { MemoryExtractorAdapter } from './extractor.js';
-import { claimJobBatch, finalizeRebuildState, type JobRow, markJobFailedRecord, processSidecarJob, streamRebuildSidecar } from './job-worker-helpers.js';
+import { claimJobBatch, finalizeRebuildState, type JobRow, markJobFailedRecord, processLocalRegenerateJobs, processSidecarJob, streamRebuildSidecar } from './job-worker-helpers.js';
 import { EVENT_CONTEXT_COLS } from './row-mappers.js';
 import type { SidecarEngineAdapter } from './sidecar.js';
 import { mapEventRow, type MemoryCoreStore } from './store.js';
@@ -228,6 +228,14 @@ export class MemoryJobWorker {
         }
       }
       for (const ownerId of touchedOwners) this.advanceWatermarks(ownerId);
+    } else {
+      const reg = processLocalRegenerateJobs(
+        this.store, nowIso, this.leaseMs, this.batchSize, this.maxAttempts, this.baseBackoffMs, this.maxBackoffMs
+      );
+      summary.claimed += reg.claimed;
+      summary.completed += reg.completed;
+      summary.retried += reg.retried;
+      summary.dead += reg.dead;
     }
     return summary;
   }

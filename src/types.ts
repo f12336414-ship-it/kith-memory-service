@@ -6,7 +6,7 @@ import {
 } from './sensitivity.js';
 
 export type ArtifactCategory = 'user_attachment' | 'deliverable' | 'ephemeral_ui';
-export type MemoryStatus = 'active' | 'superseded' | 'withdrawn';
+export type MemoryStatus = 'active' | 'superseded' | 'withdrawn' | 'quarantined';
 export type MemoryBasis = 'user_explicit' | 'verified_receipt' | 'model_inferred';
 export type EngineStatus = 'ok' | 'lagging' | 'quarantined' | 'offline';
 export type Role = SensitivityRole;

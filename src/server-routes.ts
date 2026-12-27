@@ -202,7 +202,7 @@ export async function handleAuxiliaryRoute(
         return ids.every((id) => {
           if (typeof id !== 'string') return false;
           const mem = store.getMemoryById(auth.ownerId, id);
-          return Boolean(mem && canReadMemoryRecord(auth, mem));
+          return Boolean(mem && mem.status !== 'withdrawn' && mem.status !== 'quarantined' && canReadMemoryRecord(auth, mem));
         });
       });
     }

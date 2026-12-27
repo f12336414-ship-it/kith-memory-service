@@ -6,7 +6,7 @@ import {
   ARTIFACT_KNOWN_FIELDS, assertSchemaFileVersion, CANONICAL_FORMAT_VERSION,
   type CanonicalArchiveManifest, type CanonicalImportResult, type CanonicalVerifyResult,
   encodeCanonicalRow, encodeIdentityExportRow, EVENT_KNOWN_FIELDS, extractExtensionsWithUnknowns,
-  MEMORY_KNOWN_FIELDS, normalizeArchiveSensitivity, parseArchiveMajorVersion, validateRowExtensions,
+  normalizeArchiveSensitivity, parseArchiveMajorVersion, validateRowExtensions,
 } from './archive-codec.js';
 import {
   DELEGATION_ARCHIVE_FILES, encodeEventWithDelegation, exportDelegationTables,
@@ -21,6 +21,7 @@ import {
 import { bumpDatasetEpoch, getDatasetInfo } from './dataset-lineage.js';
 import { isDirectiveEvent } from './directives.js';
 import { isArchivedEventTombstoned } from './event-identity.js';
+import { importArchiveMemoriesWithClosureInTx, regenerateMemoryFromEvidenceInTx } from './memory-regenerate.js';
 import { EVENT_CONTEXT_COLS } from './row-mappers.js';
 import { SCHEMA_VERSION } from './schema.js';
 import { MemoryCoreStore } from './store.js';
@@ -193,7 +194,12 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
   const store = new MemoryCoreStore(targetDataDir);
   try {
     const tombSet = new Set(tombstones.map((t) => `${t.owner_id}|${t.key_hash}`));
+    const tombstonedEventKeys = new Set(
+      tombstones.filter((t) => t.target_kind === 'event' && t.target_id).map((t) => `${t.owner_id}|${t.target_id}`)
+    );
     const deletedEventIds = new Set<string>();
+    const deletedEventKeys = new Set<string>();
+    const aliveEventKeys = new Set<string>();
     let suppressedTombstones = 0;
     let importedEvents = 0;
     const importedEpoch = typeof manifest.epoch === 'number' && Number.isSafeInteger(manifest.epoch) && manifest.epoch >= 1 ? manifest.epoch : 1;
@@ -223,8 +229,15 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
         } else suppressedTombstones += 1;
       }
       for (const [idx, ev] of readJsonl<Record<string, unknown>>(path.join(resolved, 'events.jsonl')).entries()) {
-        const deleted = Boolean(ev.deleted_at) || isArchivedEventTombstoned(ev, tombSet);
-        if (deleted) { suppressedTombstones += 1; deletedEventIds.add(String(ev.event_id)); }
+        const evKey = `${ev.owner_id}|${ev.event_id}`;
+        const deleted = Boolean(ev.deleted_at) || tombstonedEventKeys.has(evKey) || isArchivedEventTombstoned(ev, tombSet);
+        if (deleted) {
+          suppressedTombstones += 1;
+          deletedEventIds.add(String(ev.event_id));
+          deletedEventKeys.add(evKey);
+        } else {
+          aliveEventKeys.add(evKey);
+        }
         const ext = extractExtensionsWithUnknowns(ev, EVENT_KNOWN_FIELDS, `events.jsonl:${idx + 1}`);
         const del = extractEventDelegation(ev, ext.extensionsJson, deleted);
         const body = deleted ? null : (ev.body as string | null);
@@ -235,32 +248,37 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
           .run(String(ev.event_id), String(ev.owner_id), (ev.conversation_id ?? null) as string | null, (ev.turn_id ?? null) as string | null, (ev.origin_scope ?? null) as string | null, (ev.origin_message_id ?? null) as string | null, (ev.work_id ?? null) as string | null, (ev.task_id ?? null) as string | null, (ev.parent_task_id ?? null) as string | null, (ev.mission_id ?? null) as string | null, (ev.node_id ?? null) as string | null, (ev.attempt ?? null) as number | null, del.rootSessionId, del.contextId, del.invocationId, del.captureRole);
         if (!deleted) importedEvents += 1;
       }
-      for (const [idx, m] of readJsonl<Record<string, unknown>>(path.join(resolved, 'memories.jsonl')).entries()) {
-        const blocked = tombSet.has(`${m.owner_id}|${sha256Hex(`${m.owner_id}|memory|${m.memory_id}`)}`) || tombSet.has(`${m.owner_id}|${sha256Hex(`${m.owner_id}|memory|${m.memory_id}|r${Number(m.revision)}`)}`) || (m.status === 'withdrawn' && m.value === '[deleted]');
-        if (blocked) suppressedTombstones += 1;
-        const ext = extractExtensionsWithUnknowns(m, MEMORY_KNOWN_FIELDS, `memories.jsonl:${idx + 1}`);
-        store.db.prepare('INSERT OR REPLACE INTO memories (memory_id, revision, owner_id, kind, subject_key, subject, value, applies_to, basis, status, generator_version, valid_from, valid_to, recorded_at, recorded_to, seq, source_event_ids_json, artifact_ids_json, metadata_json, sensitivity, extensions_json, critical_extensions_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(String(m.memory_id), Number(m.revision), String(m.owner_id), String(m.kind), String(m.subject_key), String(m.subject), blocked ? '[deleted]' : String(m.value), String(m.applies_to), String(m.basis), blocked ? 'withdrawn' : String(m.status), String(m.generator_version), String(m.valid_from), (m.valid_to ?? null) as string | null, String(m.recorded_at), (m.recorded_to ?? null) as string | null, Number(m.seq), String(m.source_event_ids_json), String(m.artifact_ids_json), blocked ? null : ((m.metadata_json ?? null) as string | null), normalizeArchiveSensitivity(m.sensitivity), blocked ? null : ext.extensionsJson, blocked ? null : ext.criticalExtensionsJson);
+      for (const c of readJsonl<Record<string, unknown>>(path.join(resolved, 'changes.jsonl'))) {
+        store.db.prepare('INSERT OR REPLACE INTO changes (owner_id, seq, target_kind, target_id, revision, operation, tombstone_key_hash, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+          .run(String(c.owner_id), Number(c.seq), String(c.target_kind), String(c.target_id), (c.revision ?? null) as number | null, String(c.operation), (c.tombstone_key_hash ?? null) as string | null, String(c.recorded_at));
+        store.db.prepare('UPDATE owner_seq SET last_seq = MAX(last_seq, ?) WHERE owner_id = ?').run(Number(c.seq), String(c.owner_id));
       }
+      const memClosure = importArchiveMemoriesWithClosureInTx(
+        store, readJsonl<Record<string, unknown>>(path.join(resolved, 'memories.jsonl')),
+        { tombSet, deletedEventKeys, aliveEventKeys, tombstonedEventKeys, nowIso }
+      );
+      suppressedTombstones += memClosure.suppressedCount;
       for (const cst of readJsonl<Record<string, unknown>>(path.join(resolved, 'constraints.jsonl'))) {
-        const blocked = deletedEventIds.has(String(cst.source_event_id));
+        const blocked = deletedEventIds.has(String(cst.source_event_id)) || tombstonedEventKeys.has(`${cst.owner_id}|${cst.source_event_id}`);
         const polarity = cst.polarity === 'allow' ? 'allow' : 'forbid';
         store.db.prepare('INSERT OR REPLACE INTO constraints (constraint_id, owner_id, source_event_id, origin_work_id, applies_to, action_key, action_category, polarity, enforcement, excluded_scopes_json, summary, status, version, seq, occurred_at, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
           .run(String(cst.constraint_id), String(cst.owner_id), String(cst.source_event_id), (cst.origin_work_id ?? null) as string | null, String(cst.applies_to), String(cst.action_key), String(cst.action_category ?? 'general'), polarity, String(cst.enforcement ?? (polarity === 'allow' ? 'allow' : 'forbid')), String(cst.excluded_scopes_json ?? '[]'), blocked ? '[deleted]' : String(cst.summary), blocked ? 'withdrawn' : String(cst.status), Number(cst.version), Number(cst.seq), String(cst.occurred_at), String(cst.recorded_at));
       }
       for (const r of readJsonl<Record<string, unknown>>(path.join(resolved, 'relations.jsonl'))) {
+        const rOwner = String(r.owner_id);
+        const fromDel = String(r.from_kind) === 'event' && (deletedEventKeys.has(`${rOwner}|${r.from_id}`) || tombstonedEventKeys.has(`${rOwner}|${r.from_id}`));
+        const toDel = String(r.to_kind) === 'event' && (deletedEventKeys.has(`${rOwner}|${r.to_id}`) || tombstonedEventKeys.has(`${rOwner}|${r.to_id}`));
+        if (fromDel || toDel) continue;
         store.db.prepare('INSERT OR IGNORE INTO relations (owner_id, from_kind, from_id, type, to_kind, to_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-          .run(String(r.owner_id), String(r.from_kind), String(r.from_id), String(r.type), String(r.to_kind), String(r.to_id), String(r.created_at));
+          .run(rOwner, String(r.from_kind), String(r.from_id), String(r.type), String(r.to_kind), String(r.to_id), String(r.created_at));
       }
       for (const g of readJsonl<Record<string, unknown>>(path.join(resolved, 'gaps.jsonl'))) {
         if (String(g.status) !== 'pending' || (String(g.from_kind) === 'event' && deletedEventIds.has(String(g.from_id)))) continue;
         store.db.prepare('INSERT INTO pending_relations (owner_id, from_kind, from_id, type, target_source_id, target_source_event_id, created_at, expires_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
           .run(String(g.owner_id), String(g.from_kind), String(g.from_id), String(g.type), String(g.target_source_id), String(g.target_source_event_id), String(g.created_at), String(g.expires_at), 'pending');
       }
-      for (const c of readJsonl<Record<string, unknown>>(path.join(resolved, 'changes.jsonl'))) {
-        store.db.prepare('INSERT OR REPLACE INTO changes (owner_id, seq, target_kind, target_id, revision, operation, tombstone_key_hash, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(String(c.owner_id), Number(c.seq), String(c.target_kind), String(c.target_id), (c.revision ?? null) as number | null, String(c.operation), (c.tombstone_key_hash ?? null) as string | null, String(c.recorded_at));
-        store.db.prepare('UPDATE owner_seq SET last_seq = MAX(last_seq, ?) WHERE owner_id = ?').run(Number(c.seq), String(c.owner_id));
+      for (const item of memClosure.toRegenerate) {
+        regenerateMemoryFromEvidenceInTx(store, item.ownerId, item.memoryId, item.revision, { enqueueSidecarJob: false, nowIso });
       }
       const curInfo = getDatasetInfo(store.db);
       const baseEpoch = Math.max(curInfo.epoch, importedEpoch, 1);

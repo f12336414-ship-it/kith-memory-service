@@ -56,6 +56,10 @@ export function normalizeSensitivityList(values: readonly string[] | undefined):
   return out;
 }
 
+export function sensitivityRank(s: Sensitivity | 'work' | null | undefined): number {
+  return SENSITIVITY_RANK[normalizeSensitivity(s)];
+}
+
 export function maxSensitivity(...values: ReadonlyArray<Sensitivity | null | undefined>): Sensitivity {
   let best: Sensitivity | null = null;
   for (const v of values) {

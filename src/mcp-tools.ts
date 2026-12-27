@@ -223,6 +223,9 @@ export function buildMcpTools(opts: {
         const memoryId = reqString(args, 'memory_id');
         const sourceEventIds = reqStringArray(args, 'source_event_ids');
         const current = store.getMemoryById(auth.ownerId, memoryId);
+        if (current && current.status === 'quarantined') {
+          throw new MemoryError('MEMORY_QUARANTINED', 'Memory is quarantined pending regeneration', 409);
+        }
         if (current && !canReadMemoryRecord(auth, current)) {
           throw new MemoryError('FORBIDDEN', 'Access denied', 403);
         }

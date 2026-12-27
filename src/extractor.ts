@@ -73,6 +73,10 @@ export class RuleBasedMemoryExtractor implements MemoryExtractorAdapter {
   readonly version = 'rule-v2';
 
   async extract(event: EventRecord, ctx: MemoryExtractorContext): Promise<ExtractedMemoryCandidate[]> {
+    return this.extractSync(event, ctx);
+  }
+
+  extractSync(event: EventRecord, ctx: MemoryExtractorContext): ExtractedMemoryCandidate[] {
     if (event.deletedAt || !event.body || !event.body.trim()) return [];
     if (event.kind.startsWith('playbook_')) return [];
 

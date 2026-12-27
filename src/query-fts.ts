@@ -24,7 +24,17 @@ function buildSensitivityClause(auth: AuthContext, col: string): { sql: string; 
   return { sql: `AND ${col} IN (${placeholders})`, params: allowed };
 }
 
+export function isNewerMemoryRevision(cand: MemoryRecord, prev: MemoryRecord): boolean {
+  const candMs = Date.parse(cand.validFrom);
+  const prevMs = Date.parse(prev.validFrom);
+  if (Number.isFinite(candMs) && Number.isFinite(prevMs) && candMs !== prevMs) {
+    return candMs > prevMs;
+  }
+  return cand.revision > prev.revision;
+}
+
 export function matchesMemoryTemporal(m: MemoryRecord, req: RecallRequest): boolean {
+  if (m.status === 'quarantined') return false;
   if (m.status === 'withdrawn' && m.value === '[deleted]') return false;
   if (req.asOf) {
     if (!(m.validFrom <= req.asOf && (!m.validTo || m.validTo > req.asOf))) return false;
@@ -50,7 +60,7 @@ export function searchAuthorizedFtsMemories(
   const batchSize = Math.max(limit * 10, 50);
   const workHint = req.workHint?.trim() || undefined;
 
-  const clauses: string[] = ['memories_fts MATCH ?', 'm.owner_id = ?'];
+  const clauses: string[] = ['memories_fts MATCH ?', 'm.owner_id = ?', "m.status != 'quarantined'"];
   const baseParams: Array<string | number> = [matchExpr, ownerId];
 
   if (req.asOf) {
@@ -89,7 +99,7 @@ export function searchAuthorizedFtsMemories(
         if (!matchesExactQueryTerms(`${m.subject} ${m.value}`, req.query)) continue;
         if (dedupByKnownAt) {
           const prev = bestById.get(m.memoryId);
-          if (!prev || m.revision > prev.revision) bestById.set(m.memoryId, m);
+          if (!prev || isNewerMemoryRevision(m, prev)) bestById.set(m.memoryId, m);
         } else {
           collected.push(m);
           if (collected.length >= targetCount) return collected;

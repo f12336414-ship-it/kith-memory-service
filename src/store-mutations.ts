@@ -137,7 +137,7 @@ export function forgetSourceInTx(store: ForgetStorePort, ownerId: string, req: F
         }
         const affectedSet = new Set(affectedEventIds);
         withdrawConstraintsForEvents(store, ownerId, affectedEventIds);
-        const mems = store.db.prepare(`SELECT * FROM memories WHERE owner_id = ? AND status IN ('active', 'superseded')`).all(ownerId) as Array<Record<string, unknown>>;
+        const mems = store.db.prepare(`SELECT * FROM memories WHERE owner_id = ? AND status IN ('active', 'superseded', 'quarantined')`).all(ownerId) as Array<Record<string, unknown>>;
         const withdrawnByMem = new Map<string, number[]>();
         for (const m of mems) {
           const sources = JSON.parse(String(m.source_event_ids_json)) as string[];
@@ -155,12 +155,16 @@ export function forgetSourceInTx(store: ForgetStorePort, ownerId: string, req: F
             store.enqueueJob(ownerId, 'memory', mid, rev, 'remove_memory', now);
           } else {
             if (!updatedMemoryIds.includes(mid)) updatedMemoryIds.push(mid);
-            // Strip metadata_json so deleted event quotes/rationales cannot linger on multi-source memories.
-            store.db.prepare('UPDATE memories SET source_event_ids_json = ?, metadata_json = NULL, extensions_json = NULL, critical_extensions_json = NULL WHERE owner_id = ? AND memory_id = ? AND revision = ?').run(JSON.stringify(remaining), ownerId, mid, rev);
+            // Quarantine immediately so forgotten source A can never be recalled before regeneration.
+            store.db.prepare(`UPDATE memories SET status = 'quarantined', value = '[quarantined]', source_event_ids_json = ?, metadata_json = NULL, extensions_json = NULL, critical_extensions_json = NULL WHERE owner_id = ? AND memory_id = ? AND revision = ?`).run(JSON.stringify(remaining), ownerId, mid, rev);
+            store.db.prepare('DELETE FROM memories_fts WHERE owner_id = ? AND memory_id = ? AND revision = ?').run(ownerId, mid, rev);
+            const qSeq = store.nextSeq(ownerId);
+            store.recordChange(ownerId, qSeq, 'memory', mid, 'memory_quarantined', rev, null, now);
+            store.enqueueJob(ownerId, 'memory', mid, rev, 'remove_memory', now);
             store.enqueueJob(ownerId, 'memory', mid, rev, 'regenerate_memory', now);
           }
         }
-        deleteDerivedProposalsAndDigests(store, ownerId, affectedEventIds, revokedMemoryIds);
+        deleteDerivedProposalsAndDigests(store, ownerId, affectedEventIds, [...revokedMemoryIds, ...updatedMemoryIds]);
         for (const eid of eventsToRemove) {
           store.enqueueJob(ownerId, 'event', eid, null, 'remove_event', now);
         }
@@ -185,7 +189,7 @@ export function forgetSourceInTx(store: ForgetStorePort, ownerId: string, req: F
           }
         }
         for (const eid of affectedSet) {
-          store.db.prepare(`DELETE FROM relations WHERE owner_id = ? AND ((from_kind = 'event' AND from_id = ? AND to_kind = 'artifact') OR (to_kind = 'event' AND to_id = ? AND from_kind = 'artifact'))`).run(ownerId, eid, eid);
+          store.db.prepare(`DELETE FROM relations WHERE owner_id = ? AND ((from_kind = 'event' AND from_id = ? AND to_kind = 'artifact') OR (to_kind = 'event' AND to_id = ? AND from_kind IN ('artifact', 'memory')))`).run(ownerId, eid, eid);
         }
       }
     } else if (req.targetKind === 'memory') {

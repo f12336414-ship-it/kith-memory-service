@@ -1,6 +1,6 @@
 import { constraintConflictsWithStatement, listApplicableActiveConstraints } from './constraints.js';
 import { directiveConflictsWithMemory, extractTopicTokens, hasTopicOverlap, isPermissiveStatement, isRestrictiveDirective, scopesCompatible } from './directives.js';
-import { collectUnextractedTailFromStore, matchesMemoryTemporal, searchAuthorizedFtsEvents, searchAuthorizedFtsMemories } from './query-fts.js';
+import { collectUnextractedTailFromStore, isNewerMemoryRevision, matchesMemoryTemporal, searchAuthorizedFtsEvents, searchAuthorizedFtsMemories } from './query-fts.js';
 import { canReadArtifact, canReadEventRecord, canReadMemoryRecord, canUseSidecarReflect, sameCompartmentOrGlobal } from './query-access.js';
 import {
   applyBudget,
@@ -108,18 +108,18 @@ export class MemoryQueryEngine {
       const ev = this.store.getEventById(ownerId, it.id);
       return ev ? !isSuppressedEvent(ev) : true;
     });
-    const bestMemRev = !req.asOf && req.knownAt ? new Map<string, number>() : null;
-    if (bestMemRev) {
+    const bestMem = !req.asOf && req.knownAt ? new Map<string, MemoryRecord>() : null;
+    if (bestMem) {
       for (const entry of collected) {
         if (!entry.memory) continue;
-        const prev = bestMemRev.get(entry.memory.memoryId);
-        if (prev === undefined || entry.memory.revision > prev) bestMemRev.set(entry.memory.memoryId, entry.memory.revision);
+        const prev = bestMem.get(entry.memory.memoryId);
+        if (!prev || isNewerMemoryRevision(entry.memory, prev)) bestMem.set(entry.memory.memoryId, entry.memory);
       }
     }
     const suppressedStaleMemoryIds: string[] = [];
     const filteredItems: RecallItem[] = [];
     for (const entry of collected) {
-      if (entry.memory && bestMemRev && entry.memory.revision !== bestMemRev.get(entry.memory.memoryId)) continue;
+      if (entry.memory && bestMem && entry.memory.revision !== bestMem.get(entry.memory.memoryId)?.revision) continue;
       if (entry.memory && !isHistorical) {
         const memText = `${entry.memory.subject} ${entry.memory.value}`;
         const memSeq = effectiveMemorySeq(this.store, ownerId, entry.memory);
@@ -282,7 +282,7 @@ export class MemoryQueryEngine {
       return { artifact: art };
     }
     const mem = this.store.getMemoryById(auth.ownerId, req.targetId);
-    if (!mem || mem.status === 'withdrawn') throw new MemoryError('NOT_FOUND', 'Memory not found', 404);
+    if (!mem || mem.status === 'withdrawn' || mem.status === 'quarantined') throw new MemoryError('NOT_FOUND', 'Memory not found', 404);
     if (!canReadMemoryRecord(auth, mem)) throw new MemoryError('FORBIDDEN', 'Access denied', 403);
     return { memory: mem };
   }

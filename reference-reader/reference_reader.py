@@ -285,25 +285,72 @@ def is_event_tombstoned(ev: dict[str, Any], tomb_set: set[tuple[str, str]]) -> b
         return False
     actor = actor_raw.lower()
     origin_msg_id = _norm_id_part(ev.get("origin_message_id"))
+    norm_body = _norm_utterance_body(ev.get("body"))
+    body_hash = sha256_text(norm_body) if norm_body else None
     if origin_msg_id:
         msg_hash = sha256_text(f"{owner_id}|canonical_msg|{conv_id}|{origin_msg_id}|{actor}")
         if (owner_id, msg_hash) in tomb_set:
             return True
-    turn_id = _norm_id_part(ev.get("turn_id"))
-    if turn_id:
-        kind_raw = (_norm_id_part(ev.get("kind")) or "chat").lower()
-        channel = "chat" if kind_raw in CHAT_STREAM_KINDS else kind_raw
-        turn_hash = sha256_text(f"{owner_id}|canonical_turn|{conv_id}|{turn_id}|{actor}|{channel}")
-        if (owner_id, turn_hash) in tomb_set:
-            return True
+    else:
+        turn_id = _norm_id_part(ev.get("turn_id"))
+        if turn_id and body_hash:
+            kind_raw = (_norm_id_part(ev.get("kind")) or "chat").lower()
+            channel = "chat" if kind_raw in CHAT_STREAM_KINDS else kind_raw
+            turn_hash = sha256_text(f"{owner_id}|canonical_turn|{conv_id}|{turn_id}|{actor}|{channel}|{body_hash}")
+            if (owner_id, turn_hash) in tomb_set:
+                return True
     norm_at = _norm_occurred_at_utc(ev.get("occurred_at"))
-    norm_body = _norm_utterance_body(ev.get("body"))
-    if norm_at and norm_body:
-        body_hash = sha256_text(norm_body)
+    if norm_at and body_hash:
         utt_hash = sha256_text(f"{owner_id}|canonical_utterance|{conv_id}|{norm_at}|{actor}|{body_hash}")
         if (owner_id, utt_hash) in tomb_set:
             return True
     return False
+
+
+def build_event_liveness(
+    data: dict[str, list[dict[str, Any]]],
+    tombstones: list[dict[str, Any]],
+) -> tuple[set[tuple[str, str]], set[tuple[str, str]], set[tuple[str, str]]]:
+    tomb_set = build_tombstone_set(tombstones)
+    tomb_event_targets: set[tuple[str, str]] = set()
+    for row in tombstones:
+        if row.get("target_kind") == "event" and isinstance(row.get("owner_id"), str) and isinstance(row.get("target_id"), str):
+            tomb_event_targets.add((row["owner_id"], row["target_id"]))
+    deleted_event_keys: set[tuple[str, str]] = set(tomb_event_targets)
+    alive_event_keys: set[tuple[str, str]] = set()
+    for ev in data["events.jsonl"]:
+        key = (str(ev.get("owner_id", "")), str(ev.get("event_id", "")))
+        if ev.get("deleted_at") is not None or key in tomb_event_targets or is_event_tombstoned(ev, tomb_set):
+            deleted_event_keys.add(key)
+        else:
+            alive_event_keys.add(key)
+    return tomb_set, deleted_event_keys, alive_event_keys
+
+
+def is_claim_excluded(
+    claim: dict[str, Any],
+    tomb_set: set[tuple[str, str]],
+    deleted_event_keys: set[tuple[str, str]],
+    alive_event_keys: set[tuple[str, str]],
+) -> bool:
+    if is_claim_tombstoned(claim, tomb_set) or claim.get("status") in ("withdrawn", "quarantined"):
+        return True
+    owner_id = str(claim.get("owner_id", ""))
+    src_ids = parse_json_list_field(claim.get("source_event_ids_json"))
+    for eid in src_ids:
+        key = (owner_id, eid)
+        if key in deleted_event_keys or key not in alive_event_keys:
+            return True
+    return False
+
+
+def merge_tombstones(
+    archive_tombstones: list[dict[str, Any]],
+    external_tombstones_path: Path | None,
+) -> list[dict[str, Any]]:
+    if external_tombstones_path is None:
+        return archive_tombstones
+    return [*archive_tombstones, *read_jsonl(external_tombstones_path.resolve())]
 
 
 def is_claim_tombstoned(claim: dict[str, Any], tomb_set: set[tuple[str, str]]) -> bool:
@@ -429,7 +476,7 @@ def verify_bundle(archive_dir: Path) -> dict[str, Any]:
                 elif is_legacy:
                     legacy_work_sensitivity_count += 1
 
-    tomb_set = build_tombstone_set(data["tombstones.jsonl"])
+    tomb_set, deleted_event_keys, _alive_event_keys = build_event_liveness(data, data["tombstones.jsonl"])
 
     for art in data["artifacts.jsonl"]:
         aid = art.get("artifact_id", "<unknown>")
@@ -476,10 +523,35 @@ def verify_bundle(archive_dir: Path) -> dict[str, Any]:
     for claim in data["memories.jsonl"]:
         mid = claim.get("memory_id", "<unknown>")
         rev = claim.get("revision", "?")
+        owner_id = str(claim.get("owner_id", ""))
+        status = claim.get("status")
         tombstoned = is_claim_tombstoned(claim, tomb_set)
         forgotten = tombstoned or (
-            claim.get("status") == "withdrawn" and claim.get("value") == "[deleted]"
+            status == "withdrawn" and claim.get("value") == "[deleted]"
         )
+        if status == "quarantined":
+            if claim.get("value") != "[quarantined]":
+                errors.append(
+                    f"Oblivion leak on quarantined claim {mid}@r{rev}: value must be '[quarantined]'"
+                )
+            for field in (
+                "metadata_json",
+                "metadata",
+                "extensions_json",
+                "extensions",
+                "critical_extensions_json",
+                "critical_extensions",
+            ):
+                if claim.get(field) is not None:
+                    errors.append(
+                        f"Oblivion leak on quarantined claim {mid}@r{rev}: field {field!r} must be null"
+                    )
+        if status != "withdrawn":
+            for eid in parse_json_list_field(claim.get("source_event_ids_json")):
+                if (owner_id, eid) in deleted_event_keys:
+                    errors.append(
+                        f"Oblivion leak on claim {mid}@r{rev}: references deleted/tombstoned source event {eid}"
+                    )
         if not forgotten:
             continue
         if claim.get("value") != "[deleted]":
@@ -551,6 +623,7 @@ def timeline_bundle(
     as_of: str | None = None,
     known_at: str | None = None,
     limit: int | None = None,
+    tombstones_path: Path | None = None,
 ) -> dict[str, Any]:
     manifest, data = load_bundle(archive_dir.resolve())
     guard_errors = _fail_closed_guard(manifest, data)
@@ -558,7 +631,8 @@ def timeline_bundle(
         return {"ok": False, "errors": guard_errors, "items": []}
 
     id_map = build_identity_map(data["identities.jsonl"])
-    tomb_set = build_tombstone_set(data["tombstones.jsonl"])
+    tombstones = merge_tombstones(data["tombstones.jsonl"], tombstones_path)
+    _tomb_set, deleted_event_keys, _alive_event_keys = build_event_liveness(data, tombstones)
     as_of_dt = parse_iso_utc(as_of) if as_of else None
     known_at_dt = parse_iso_utc(known_at) if known_at else None
 
@@ -566,7 +640,7 @@ def timeline_bundle(
     for ev in data["events.jsonl"]:
         if owner and ev.get("owner_id") != owner:
             continue
-        if ev.get("deleted_at") is not None or is_event_tombstoned(ev, tomb_set):
+        if (str(ev.get("owner_id", "")), str(ev.get("event_id", ""))) in deleted_event_keys:
             continue
         occ_dt = parse_iso_utc(str(ev["occurred_at"]))
         rec_dt = parse_iso_utc(str(ev["recorded_at"]))
@@ -618,6 +692,7 @@ def query_bundle(
     owner: str | None = None,
     as_of: str | None = None,
     known_at: str | None = None,
+    tombstones_path: Path | None = None,
 ) -> dict[str, Any]:
     manifest, data = load_bundle(archive_dir.resolve())
     guard_errors = _fail_closed_guard(manifest, data)
@@ -625,7 +700,8 @@ def query_bundle(
         return {"ok": False, "errors": guard_errors, "claims": [], "events": []}
 
     id_map = build_identity_map(data["identities.jsonl"])
-    tomb_set = build_tombstone_set(data["tombstones.jsonl"])
+    tombstones = merge_tombstones(data["tombstones.jsonl"], tombstones_path)
+    tomb_set, deleted_event_keys, alive_event_keys = build_event_liveness(data, tombstones)
     needle = term.strip().lower()
     as_of_dt = parse_iso_utc(as_of) if as_of else None
     known_at_dt = parse_iso_utc(known_at) if known_at else None
@@ -634,7 +710,7 @@ def query_bundle(
     for claim in data["memories.jsonl"]:
         if owner and claim.get("owner_id") != owner:
             continue
-        if is_claim_tombstoned(claim, tomb_set) or claim.get("status") == "withdrawn":
+        if is_claim_excluded(claim, tomb_set, deleted_event_keys, alive_event_keys):
             continue
         haystack = " ".join([
             str(claim.get("memory_id", "")),
@@ -689,7 +765,7 @@ def query_bundle(
     for ev in data["events.jsonl"]:
         if owner and ev.get("owner_id") != owner:
             continue
-        if ev.get("deleted_at") is not None or is_event_tombstoned(ev, tomb_set):
+        if (str(ev.get("owner_id", "")), str(ev.get("event_id", ""))) in deleted_event_keys:
             continue
         haystack = " ".join([
             str(ev.get("event_id", "")),
@@ -740,7 +816,7 @@ def _normalize_kind(raw: str) -> str:
     return k
 
 
-def trace_bundle(archive_dir: Path, kind: str, target_id: str) -> dict[str, Any]:
+def trace_bundle(archive_dir: Path, kind: str, target_id: str, tombstones_path: Path | None = None) -> dict[str, Any]:
     manifest, data = load_bundle(archive_dir.resolve())
     guard_errors = _fail_closed_guard(manifest, data)
     if guard_errors:
@@ -748,10 +824,18 @@ def trace_bundle(archive_dir: Path, kind: str, target_id: str) -> dict[str, Any]
 
     norm_kind = _normalize_kind(kind)
     id_map = build_identity_map(data["identities.jsonl"])
-    events_by_id = {str(e.get("event_id")): e for e in data["events.jsonl"]}
+    tombstones = merge_tombstones(data["tombstones.jsonl"], tombstones_path)
+    tomb_set, deleted_event_keys, alive_event_keys = build_event_liveness(data, tombstones)
+    events_by_id = {
+        str(e.get("event_id")): e
+        for e in data["events.jsonl"]
+        if (str(e.get("owner_id", "")), str(e.get("event_id", ""))) not in deleted_event_keys
+    }
     artifacts_by_id = {str(a.get("artifact_id")): a for a in data["artifacts.jsonl"]}
     claims_by_id: dict[str, list[dict[str, Any]]] = {}
     for m in data["memories.jsonl"]:
+        if is_claim_excluded(m, tomb_set, deleted_event_keys, alive_event_keys):
+            continue
         claims_by_id.setdefault(str(m.get("memory_id")), []).append(m)
 
     root: Any = None
@@ -765,9 +849,9 @@ def trace_bundle(archive_dir: Path, kind: str, target_id: str) -> dict[str, Any]
         if cycle_err:
             return {"ok": False, "errors": [cycle_err]}
         root = id_map.get(resolved_id or target_id)
-        for ev in data["events.jsonl"]:
+        for eid, ev in events_by_id.items():
             if ev.get("work_id") in redirect_chain or ev.get("source_id") in redirect_chain:
-                linked_event_ids.add(str(ev.get("event_id")))
+                linked_event_ids.add(eid)
         for mid, revs in claims_by_id.items():
             if any(r.get("applies_to") in redirect_chain for r in revs):
                 linked_claim_ids.add(mid)
@@ -782,7 +866,7 @@ def trace_bundle(archive_dir: Path, kind: str, target_id: str) -> dict[str, Any]
         revs = claims_by_id.get(target_id, [])
         root = sorted(revs, key=lambda r: int(r.get("revision", 0))) if revs else None
         for r in revs:
-            linked_event_ids.update(parse_json_list_field(r.get("source_event_ids_json")))
+            linked_event_ids.update(eid for eid in parse_json_list_field(r.get("source_event_ids_json")) if eid in events_by_id)
             linked_artifact_ids.update(parse_json_list_field(r.get("artifact_ids_json")))
     elif norm_kind == "artifact":
         root = artifacts_by_id.get(target_id)
@@ -790,7 +874,7 @@ def trace_bundle(archive_dir: Path, kind: str, target_id: str) -> dict[str, Any]
         return {"ok": False, "errors": [f"Unsupported trace kind: {kind!r}"]}
 
     if root is None:
-        return {"ok": False, "errors": [f"{norm_kind} {target_id!r} not found"]}
+        return {"ok": False, "errors": [f"{norm_kind} {target_id!r} not found or excluded by tombstones"]}
 
     search_ids = {target_id, *redirect_chain}
     edges: list[dict[str, Any]] = []
@@ -799,6 +883,14 @@ def trace_bundle(archive_dir: Path, kind: str, target_id: str) -> dict[str, Any]
         to_id = str(rel.get("to_id", ""))
         from_kind = _normalize_kind(str(rel.get("from_kind", "")))
         to_kind = _normalize_kind(str(rel.get("to_kind", "")))
+        if from_kind == "event" and from_id not in events_by_id:
+            continue
+        if to_kind == "event" and to_id not in events_by_id:
+            continue
+        if from_kind == "claim" and from_id not in claims_by_id:
+            continue
+        if to_kind == "claim" and to_id not in claims_by_id:
+            continue
         if from_id in search_ids or to_id in search_ids:
             edges.append(rel)
             if from_kind == "event":
@@ -847,7 +939,7 @@ def trace_bundle(archive_dir: Path, kind: str, target_id: str) -> dict[str, Any]
             for aid in sorted(linked_artifact_ids)
             if aid in artifacts_by_id
         ],
-        "linkedClaims": sorted(linked_claim_ids),
+        "linkedClaims": sorted(cid for cid in linked_claim_ids if cid in claims_by_id),
     }
 
 
@@ -901,6 +993,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_timeline.add_argument("--as-of", dest="as_of", default=None)
     p_timeline.add_argument("--known-at", dest="known_at", default=None)
     p_timeline.add_argument("--limit", type=int, default=None)
+    p_timeline.add_argument("--tombstones", dest="tombstones", type=Path, default=None)
     p_timeline.add_argument("--json", action="store_true")
 
     p_query = sub.add_parser("query", help="Bitemporal query across claims and events")
@@ -909,12 +1002,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_query.add_argument("--owner", default=None)
     p_query.add_argument("--as-of", dest="as_of", default=None)
     p_query.add_argument("--known-at", dest="known_at", default=None)
+    p_query.add_argument("--tombstones", dest="tombstones", type=Path, default=None)
     p_query.add_argument("--json", action="store_true")
 
     p_trace = sub.add_parser("trace", help="Trace provenance, artifacts, relations, and identity redirects")
     p_trace.add_argument("archive_dir", type=Path)
     p_trace.add_argument("kind")
     p_trace.add_argument("id")
+    p_trace.add_argument("--tombstones", dest="tombstones", type=Path, default=None)
     p_trace.add_argument("--json", action="store_true")
 
     return parser
@@ -931,6 +1026,7 @@ def main(argv: list[str] | None = None) -> int:
             as_of=args.as_of,
             known_at=args.known_at,
             limit=args.limit,
+            tombstones_path=args.tombstones,
         )
     elif args.command == "query":
         result = query_bundle(
@@ -939,9 +1035,10 @@ def main(argv: list[str] | None = None) -> int:
             owner=args.owner,
             as_of=args.as_of,
             known_at=args.known_at,
+            tombstones_path=args.tombstones,
         )
     elif args.command == "trace":
-        result = trace_bundle(args.archive_dir, args.kind, args.id)
+        result = trace_bundle(args.archive_dir, args.kind, args.id, tombstones_path=args.tombstones)
     else:
         return 2
 

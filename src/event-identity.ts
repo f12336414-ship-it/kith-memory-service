@@ -60,18 +60,20 @@ export function computeCanonicalAliasHashes(input: CanonicalEventIdentityInput):
   if (!convId || !actor) return hashes;
 
   const originMsgId = normalizeIdentityPart(input.originMessageId);
+  const normBody = normalizeUtteranceBody(input.body);
+  const bodyHash = normBody ? sha256Hex(normBody) : null;
+
   if (originMsgId) {
     hashes.push(sha256Hex(`${input.ownerId}|canonical_msg|${convId}|${originMsgId}|${actor}`));
-  }
-  const turnId = normalizeIdentityPart(input.turnId);
-  if (turnId) {
-    const channel = canonicalStreamChannel(input.kind);
-    hashes.push(sha256Hex(`${input.ownerId}|canonical_turn|${convId}|${turnId}|${actor}|${channel}`));
+  } else {
+    const turnId = normalizeIdentityPart(input.turnId);
+    if (turnId && bodyHash) {
+      const channel = canonicalStreamChannel(input.kind);
+      hashes.push(sha256Hex(`${input.ownerId}|canonical_turn|${convId}|${turnId}|${actor}|${channel}|${bodyHash}`));
+    }
   }
   const normAt = normalizeOccurredAtUtc(input.occurredAt);
-  const normBody = normalizeUtteranceBody(input.body);
-  if (normAt && normBody) {
-    const bodyHash = sha256Hex(normBody);
+  if (normAt && bodyHash) {
     hashes.push(sha256Hex(`${input.ownerId}|canonical_utterance|${convId}|${normAt}|${actor}|${bodyHash}`));
   }
   return [...new Set(hashes)];
@@ -113,11 +115,18 @@ export function isEventTombstonedInTx(
   return false;
 }
 
+export interface CanonicalDuplicateMatch {
+  event_id: string;
+  seq: number;
+  work_id: string | null;
+  sensitivity: string;
+}
+
 export function findCanonicalDuplicateInTx(
   db: DatabaseSync,
   ownerId: string,
   item: EventInput
-): { event_id: string; seq: number } | undefined {
+): CanonicalDuplicateMatch | undefined {
   const convId = normalizeIdentityPart(item.context?.conversationId);
   const turnId = normalizeIdentityPart(item.context?.turnId);
   const originMsgId = normalizeIdentityPart(item.context?.originMessageId);
@@ -127,23 +136,39 @@ export function findCanonicalDuplicateInTx(
 
   const channel = canonicalStreamChannel(item.kind);
   const rows = db.prepare(
-    `SELECT e.event_id, e.seq, e.kind, e.actor, e.body, c.turn_id, c.origin_message_id
+    `SELECT e.event_id, e.seq, e.kind, e.actor, e.body, e.sensitivity, c.turn_id, c.origin_message_id, c.work_id
      FROM event_context c
      JOIN events e ON e.event_id = c.event_id
      WHERE c.owner_id = ? AND c.conversation_id = ? AND e.deleted_at IS NULL
        AND ((? IS NOT NULL AND c.origin_message_id = ?) OR (? IS NOT NULL AND c.turn_id = ?))`
   ).all(ownerId, convId, originMsgId, originMsgId, turnId, turnId) as Array<{
     event_id: string; seq: number; kind: string; actor: string; body: string | null;
-    turn_id: string | null; origin_message_id: string | null;
+    sensitivity: string; turn_id: string | null; origin_message_id: string | null; work_id: string | null;
   }>;
 
   for (const r of rows) {
     if (normalizeIdentityPart(r.actor)?.toLowerCase() !== actor) continue;
     if (normalizeUtteranceBody(r.body) !== normBody) continue;
-    const msgMatch = Boolean(originMsgId && normalizeIdentityPart(r.origin_message_id) === originMsgId);
+    const existingOriginMsgId = normalizeIdentityPart(r.origin_message_id);
+    if (originMsgId && existingOriginMsgId) {
+      if (originMsgId === existingOriginMsgId) {
+        return {
+          event_id: String(r.event_id),
+          seq: Number(r.seq),
+          work_id: typeof r.work_id === 'string' ? r.work_id : null,
+          sensitivity: String(r.sensitivity),
+        };
+      }
+      continue;
+    }
     const turnMatch = Boolean(turnId && normalizeIdentityPart(r.turn_id) === turnId && canonicalStreamChannel(r.kind) === channel);
-    if (msgMatch || turnMatch) {
-      return { event_id: String(r.event_id), seq: Number(r.seq) };
+    if (turnMatch) {
+      return {
+        event_id: String(r.event_id),
+        seq: Number(r.seq),
+        work_id: typeof r.work_id === 'string' ? r.work_id : null,
+        sensitivity: String(r.sensitivity),
+      };
     }
   }
   return undefined;
@@ -163,6 +188,7 @@ export function findCanonicalSiblingEventIdsInTx(
   if (!row) return [];
   const convId = normalizeIdentityPart(row.conversation_id);
   if (!convId) return [];
+  const targetOriginMsgId = normalizeIdentityPart(row.origin_message_id);
   const targetAliases = new Set(computeCanonicalAliasHashes({
     ownerId,
     kind: row.kind as string | null,
@@ -171,7 +197,7 @@ export function findCanonicalSiblingEventIdsInTx(
     occurredAt: row.occurred_at as string | null,
     conversationId: convId,
     turnId: row.turn_id as string | null,
-    originMessageId: row.origin_message_id as string | null,
+    originMessageId: targetOriginMsgId,
   }));
   if (targetAliases.size === 0) return [];
   const candidates = db.prepare(
@@ -181,6 +207,8 @@ export function findCanonicalSiblingEventIdsInTx(
   ).all(ownerId, convId, eventId) as Array<Record<string, unknown>>;
   const out: string[] = [];
   for (const cand of candidates) {
+    const candOriginMsgId = normalizeIdentityPart(cand.origin_message_id);
+    if (targetOriginMsgId && candOriginMsgId && targetOriginMsgId !== candOriginMsgId) continue;
     const aliases = computeCanonicalAliasHashes({
       ownerId,
       kind: cand.kind as string | null,
@@ -189,7 +217,7 @@ export function findCanonicalSiblingEventIdsInTx(
       occurredAt: cand.occurred_at as string | null,
       conversationId: convId,
       turnId: cand.turn_id as string | null,
-      originMessageId: cand.origin_message_id as string | null,
+      originMessageId: candOriginMsgId,
     });
     if (aliases.some((h) => targetAliases.has(h))) out.push(String(cand.event_id));
   }

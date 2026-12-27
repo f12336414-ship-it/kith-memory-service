@@ -119,7 +119,12 @@ function hydrateChangeEntry(
 
   if (targetKind === 'memory') {
     const mem = store.getMemoryById(ownerId, targetId, revision ?? undefined);
-    const deleted = operation === 'memory_deleted' || operation === 'memory_withdrawn' || !mem || mem.status === 'withdrawn';
+    const deleted = operation === 'memory_deleted'
+      || operation === 'memory_withdrawn'
+      || operation === 'memory_quarantined'
+      || !mem
+      || mem.status === 'withdrawn'
+      || mem.status === 'quarantined';
     if (deleted) return { ...base, sensitivity: mem?.sensitivity ?? 'private', scope: mem?.appliesTo ?? null, occurredAt: mem?.validFrom ?? recordedAt, deleted: true };
     const relations = loadOutgoingRelations(store, ownerId, 'memory', targetId);
     return {

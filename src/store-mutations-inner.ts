@@ -100,9 +100,19 @@ export function resolveClaimAccessInTx(
   return { appliesTo: reconciled.appliesTo, sensitivity: reconciled.sensitivity };
 }
 
+export function assertValidTemporalInterval(validFrom: string, validTo: string | null | undefined): void {
+  if (validTo === null || validTo === undefined) return;
+  const fromMs = Date.parse(validFrom);
+  const toMs = Date.parse(validTo);
+  if (Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs < fromMs) {
+    throw new MemoryError('INVALID_TEMPORAL_INTERVAL', 'validTo cannot precede validFrom', 400);
+  }
+}
+
 export function createMemoryNoTx(store: MutationStorePort, ownerId: string, input: MemoryInput): MemoryRecord {
   assertSupportedCriticalExtensions(input.criticalExtensions);
   const explicitSens = assertValidSensitivity(input.sensitivity);
+  assertValidTemporalInterval(input.validFrom, input.validTo);
   store.ensureOwner(ownerId);
   const memoryId = input.memoryId ?? `mem_${randomUUID()}`;
   const existing = store.db.prepare('SELECT MAX(revision) AS max_rev FROM memories WHERE owner_id = ? AND memory_id = ?')
@@ -148,13 +158,23 @@ export function correctMemoryNoTx(store: MutationStorePort, ownerId: string, inp
   assertStoreCorrectionBasisAllowed(store.db, ownerId, input.basis, input.sourceEventIds);
   const latest = store.getMemoryById(ownerId, input.memoryId);
   if (!latest) throw new MemoryError('MEMORY_NOT_FOUND', `Memory not found: ${input.memoryId}`, 404);
+  if (latest.status === 'quarantined') {
+    throw new MemoryError('MEMORY_QUARANTINED', `Memory ${input.memoryId} is quarantined pending regeneration`, 409);
+  }
   if (latest.revision !== input.expectedRevision) {
     throw new MemoryError('REVISION_CONFLICT', `Expected revision ${input.expectedRevision}, found ${latest.revision}`, 409);
   }
-  const now = new Date().toISOString();
-  const nextRev = latest.revision + 1;
-  const seq = store.nextSeq(ownerId);
+  const nextValidFrom = input.retroactive ? latest.validFrom : input.effectiveFrom;
   const nextValidTo = input.retroactive ? latest.validTo : null;
+  if (!input.retroactive) {
+    assertValidTemporalInterval(latest.validFrom, input.effectiveFrom);
+  }
+  assertValidTemporalInterval(nextValidFrom, nextValidTo);
+  const now = new Date().toISOString();
+  const maxRevRow = store.db.prepare('SELECT MAX(revision) AS max_rev FROM memories WHERE owner_id = ? AND memory_id = ?')
+    .get(ownerId, latest.memoryId) as { max_rev: number | null };
+  const nextRev = Math.max(latest.revision, Number(maxRevRow.max_rev ?? latest.revision)) + 1;
+  const seq = store.nextSeq(ownerId);
   if (input.retroactive) {
     store.db.prepare(`UPDATE memories SET status = 'superseded', recorded_to = ? WHERE owner_id = ? AND memory_id = ? AND revision = ?`)
       .run(now, ownerId, latest.memoryId, latest.revision);
@@ -222,4 +242,55 @@ export function withdrawMemoryNoTx(
   store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)')
     .run(ownerId, 'memory_withdrawn', JSON.stringify({ memoryId, expectedRevision, reason: reason ?? null }), now);
   return store.getMemoryById(ownerId, memoryId, expectedRevision)!;
+}
+
+export interface HistoricalRevisionInput {
+  memoryId: string; kind: string; subjectKey: string; subject: string; value: string;
+  appliesTo: string; basis: MemoryInput['basis']; generatorVersion: string;
+  validFrom: string; validTo: string; sourceEventIds: string[];
+  artifactIds?: string[]; metadata?: Record<string, unknown> | null;
+  sensitivity?: Sensitivity; tightenPrevRev?: number;
+}
+
+export function insertHistoricalMemoryRevisionNoTx(
+  store: MutationStorePort,
+  ownerId: string,
+  input: HistoricalRevisionInput,
+  nowIso = new Date().toISOString()
+): MemoryRecord {
+  const explicitSens = assertValidSensitivity(input.sensitivity);
+  assertValidTemporalInterval(input.validFrom, input.validTo);
+  if (input.tightenPrevRev !== undefined) {
+    const prev = store.getMemoryById(ownerId, input.memoryId, input.tightenPrevRev);
+    if (prev) {
+      assertValidTemporalInterval(prev.validFrom, input.validFrom);
+      store.db.prepare('UPDATE memories SET valid_to = ? WHERE owner_id = ? AND memory_id = ? AND revision = ?')
+        .run(input.validFrom, ownerId, input.memoryId, input.tightenPrevRev);
+    }
+  }
+  const maxRevRow = store.db.prepare('SELECT MAX(revision) AS max_rev FROM memories WHERE owner_id = ? AND memory_id = ?')
+    .get(ownerId, input.memoryId) as { max_rev: number | null };
+  const nextRev = Number(maxRevRow.max_rev ?? 0) + 1;
+  const seq = store.nextSeq(ownerId);
+  const artifactIds = input.artifactIds ?? [];
+  const { appliesTo, sensitivity } = resolveClaimAccessInTx(
+    store.db, ownerId, input.sourceEventIds, artifactIds, input.appliesTo, explicitSens
+  );
+  const metaJson = input.metadata ? JSON.stringify(input.metadata) : null;
+  store.db.prepare(
+    `INSERT INTO memories (memory_id, revision, owner_id, kind, subject_key, subject, value, applies_to, basis, status, generator_version, valid_from, valid_to, recorded_at, recorded_to, seq, source_event_ids_json, artifact_ids_json, metadata_json, sensitivity, extensions_json, critical_extensions_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'superseded', ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL)`
+  ).run(
+    input.memoryId, nextRev, ownerId, input.kind, input.subjectKey, input.subject, input.value, appliesTo,
+    input.basis, input.generatorVersion, input.validFrom, input.validTo, nowIso, seq,
+    JSON.stringify(input.sourceEventIds), JSON.stringify(artifactIds), metaJson, sensitivity
+  );
+  store.db.prepare('INSERT INTO memories_fts (memory_id, revision, owner_id, applies_to, tokens) VALUES (?, ?, ?, ?, ?)')
+    .run(input.memoryId, nextRev, ownerId, appliesTo, tokenizeForFts(`${input.subject} ${input.value}`));
+  for (const evtId of input.sourceEventIds) {
+    store.db.prepare(`INSERT OR IGNORE INTO relations (owner_id, from_kind, from_id, type, to_kind, to_id, created_at) VALUES (?, 'memory', ?, 'evidenced_by', 'event', ?, ?)`)
+      .run(ownerId, input.memoryId, evtId, nowIso);
+  }
+  store.recordChange(ownerId, seq, 'memory', input.memoryId, 'memory_backfilled', nextRev, null, nowIso);
+  return store.getMemoryById(ownerId, input.memoryId, nextRev)!;
 }

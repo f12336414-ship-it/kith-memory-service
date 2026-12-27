@@ -128,7 +128,7 @@ export function consolidateOwnerMemory(store: MemoryCoreStore, ownerId: string):
     }
     for (const [memId, chain] of byMemId) {
       if (chain.length < 2) continue;
-      chain.sort((a, b) => a.revision - b.revision);
+      chain.sort((a, b) => (Date.parse(a.validFrom) || 0) - (Date.parse(b.validFrom) || 0) || a.revision - b.revision);
       const latest = chain[chain.length - 1];
       const steps = chain.map((c) => `r${c.revision}(${c.status}): ${c.value}`).join(' -> ');
       const id = upsertDigest(
