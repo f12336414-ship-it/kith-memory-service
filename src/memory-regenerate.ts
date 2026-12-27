@@ -1,3 +1,4 @@
+import { repairMemoryTimelineAfterWithdrawInTx } from './bitemporal-repair.js';
 import { extractExtensionsWithUnknowns, MEMORY_KNOWN_FIELDS, normalizeArchiveSensitivity } from './archive-codec.js';
 import type { ExtractedMemoryCandidate } from './cognition-types.js';
 import { verifyCognitionCandidate } from './cognition-verifier.js';
@@ -153,6 +154,7 @@ export function regenerateMemoryFromEvidenceInTx(
     store.db.prepare('DELETE FROM cognition_proposals WHERE owner_id = ? AND conflict_memory_id = ?').run(ownerId, memoryId);
     pruneUnreferencedMemoryEventRelations(store, ownerId, memoryId);
     const tombstoneHash = recordMemoryWithdrawalTombstoneInTx(store, ownerId, memoryId, revision, opId, nowIso);
+    repairMemoryTimelineAfterWithdrawInTx(store, ownerId, memoryId, nowIso);
     if (enqueueSidecar) store.enqueueJob(ownerId, 'memory', memoryId, revision, 'remove_memory', nowIso);
     store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)')
       .run(ownerId, 'memory_regeneration_withdrawn', JSON.stringify({ memoryId, revision, tombstoneHash }), nowIso);
@@ -161,7 +163,10 @@ export function regenerateMemoryFromEvidenceInTx(
 
   const best = matches[matches.length - 1];
   const bestNorm = normalizeText(best.cand.value);
-  const provingEventIds = [...new Set(matches.filter((m) => normalizeText(m.cand.value) === bestNorm).map((m) => m.event.eventId))];
+  const provingMatches = matches.filter((m) => normalizeText(m.cand.value) === bestNorm);
+  const provingEventIds = [...new Set(provingMatches.map((m) => m.event.eventId))];
+  const earliestProvingAt = provingMatches[0]?.event.occurredAt;
+  const nextValidFrom = earliestProvingAt && (!mem.validTo || earliestProvingAt < mem.validTo) ? earliestProvingAt : mem.validFrom;
   const aliveArtifactIds = mem.artifactIds.filter((aid) => Boolean(
     store.db.prepare('SELECT 1 FROM artifacts WHERE owner_id = ? AND artifact_id = ? AND deleted_at IS NULL').get(ownerId, aid)
   ));
@@ -175,10 +180,10 @@ export function regenerateMemoryFromEvidenceInTx(
   const metaJson = best.cand.metadata ? JSON.stringify(best.cand.metadata) : null;
 
   store.db.prepare(
-    `UPDATE memories SET status = ?, subject = ?, value = ?, applies_to = ?, sensitivity = ?, basis = ?, source_event_ids_json = ?, artifact_ids_json = ?, metadata_json = ?, extensions_json = NULL, critical_extensions_json = NULL
+    `UPDATE memories SET status = ?, subject = ?, value = ?, applies_to = ?, sensitivity = ?, basis = ?, valid_from = ?, source_event_ids_json = ?, artifact_ids_json = ?, metadata_json = ?, extensions_json = NULL, critical_extensions_json = NULL
      WHERE owner_id = ? AND memory_id = ? AND revision = ?`
   ).run(
-    nextStatus, best.cand.subject, best.cand.value, access.appliesTo, access.sensitivity, best.cand.basis,
+    nextStatus, best.cand.subject, best.cand.value, access.appliesTo, access.sensitivity, best.cand.basis, nextValidFrom,
     JSON.stringify(provingEventIds), JSON.stringify(aliveArtifactIds), metaJson, ownerId, memoryId, revision
   );
   store.db.prepare('DELETE FROM memories_fts WHERE owner_id = ? AND memory_id = ? AND revision = ?')
@@ -187,9 +192,9 @@ export function regenerateMemoryFromEvidenceInTx(
     .run(memoryId, revision, ownerId, access.appliesTo, tokenizeForFts(`${best.cand.subject} ${best.cand.value}`));
   pruneUnreferencedMemoryEventRelations(store, ownerId, memoryId);
   for (const eid of provingEventIds) {
-    store.db.prepare(`INSERT OR IGNORE INTO relations (owner_id, from_kind, from_id, type, to_kind, to_id, created_at) VALUES (?, 'memory', ?, 'evidenced_by', 'event', ?, ?)`)
-      .run(ownerId, memoryId, eid, nowIso);
+    store.db.prepare(`INSERT OR IGNORE INTO relations (owner_id, from_kind, from_id, type, to_kind, to_id, created_at) VALUES (?, 'memory', ?, 'evidenced_by', 'event', ?, ?)`).run(ownerId, memoryId, eid, nowIso);
   }
+  repairMemoryTimelineAfterWithdrawInTx(store, ownerId, memoryId, nowIso);
   const seq = store.nextSeq(ownerId);
   store.recordChange(ownerId, seq, 'memory', memoryId, 'memory_regenerated', revision, null, nowIso);
   if (enqueueSidecar) store.enqueueJob(ownerId, 'memory', memoryId, revision, 'upsert_memory', nowIso);
@@ -199,10 +204,7 @@ export function regenerateMemoryFromEvidenceInTx(
 }
 
 export function regenerateMemoryFromEvidence(
-  store: MemoryCoreStore,
-  ownerId: string,
-  memoryId: string,
-  revision: number,
+  store: MemoryCoreStore, ownerId: string, memoryId: string, revision: number,
   opts?: { enqueueSidecarJob?: boolean; nowIso?: string; operationId?: string }
 ): RegenerateMemoryResult {
   return store.tx(() => regenerateMemoryFromEvidenceInTx(store, ownerId, memoryId, revision, opts));
@@ -227,12 +229,9 @@ export function importArchiveMemoriesWithClosureInTx(
     'INSERT OR REPLACE INTO memories (memory_id, revision, owner_id, kind, subject_key, subject, value, applies_to, basis, status, generator_version, valid_from, valid_to, recorded_at, recorded_to, seq, source_event_ids_json, artifact_ids_json, metadata_json, sensitivity, extensions_json, critical_extensions_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
   );
   const withdrawnRevs: Array<{ ownerId: string; memoryId: string; revision: number }> = [];
-
   for (let idx = 0; idx < rows.length; idx += 1) {
     const m = rows[idx];
-    const ownerId = String(m.owner_id);
-    const memoryId = String(m.memory_id);
-    const revision = Number(m.revision);
+    const ownerId = String(m.owner_id), memoryId = String(m.memory_id), revision = Number(m.revision);
     const directBlocked = ctx.tombSet.has(`${ownerId}|${sha256Hex(`${ownerId}|memory|${memoryId}`)}`)
       || ctx.tombSet.has(`${ownerId}|${sha256Hex(`${ownerId}|memory|${memoryId}|r${revision}`)}`)
       || (m.status === 'withdrawn' && m.value === '[deleted]');

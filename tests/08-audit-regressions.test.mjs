@@ -79,10 +79,10 @@ test('P0 #1: forgetSource orders remove_memory before remove_event and verifyRem
     assert.ok(docs.has(`memory:${m1.memoryId}:r1`));
     assert.ok(docs.has(`memory:${m2.memoryId}:r${m2.revision}`));
 
-    // Forget e2 -> revokes m2 only; surviving r1 and e1 must NOT trigger false quarantine.
+    // Forget e2 -> revokes m2 only, restores surviving r1 (enqueues upsert_memory after removals); must NOT trigger false quarantine.
     store.forgetSource(owner, { targetKind: 'event', targetId: e2.eventId, operationId: 'op_fg_e2' });
     const queuedActions = store.db.prepare(`SELECT action FROM jobs WHERE owner_id = ? AND state = 'pending' ORDER BY rowid ASC`).all(owner).map((r) => r.action);
-    assert.deepEqual(queuedActions, ['remove_memory', 'remove_event']);
+    assert.deepEqual(queuedActions, ['remove_memory', 'remove_event', 'upsert_memory']);
 
     const tick = await worker.tick();
     assert.deepEqual(tick.quarantinedOwners, []);

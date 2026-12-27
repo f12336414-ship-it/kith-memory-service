@@ -19,6 +19,7 @@ import {
   isNaturalLanguageQuery,
   matchesExactQueryTerms,
   matchesRelaxedQueryTokens,
+  shouldTryRelaxedFtsFallback,
 } from './tokenizer.js';
 import type { AuthContext, EventRecord, MemoryRecord, RecallItem, RecallRequest } from './types.js';
 
@@ -252,7 +253,7 @@ export function searchFtsWithFallback(
   if (!strictExpr) return { memories: [], events: [] };
   let memories = searchAuthorizedFtsMemories(store, ownerId, strictExpr, req, auth, targetCount);
   let events = searchAuthorizedFtsEvents(store, ownerId, strictExpr, req, auth, allowPlaybooks, targetCount);
-  if (memories.length === 0 && events.length === 0 && isNaturalLanguageQuery(req.query)) {
+  if (memories.length === 0 && events.length === 0 && shouldTryRelaxedFtsFallback(req.query)) {
     const tokens = extractRelaxedQueryTokens(req.query);
     const relaxedExpr = buildFtsRelaxedOrQuery(tokens);
     if (relaxedExpr) {

@@ -1,3 +1,4 @@
+import { repairMemoryTimelineAfterWithdrawInTx } from './bitemporal-repair.js';
 import type { BlobStore } from './blob-store.js';
 import { withdrawConstraintsForEvents } from './constraints.js';
 import { computeEventTombstoneEntries, findCanonicalSiblingEventIdsInTx } from './event-identity.js';
@@ -190,6 +191,7 @@ export function forgetSourceInTx(store: ForgetStorePort, ownerId: string, req: F
               const seq = store.nextSeq(ownerId);
               store.recordChange(ownerId, seq, 'memory', mid, 'memory_deleted', rev, revKeyHash, now);
             }
+            repairMemoryTimelineAfterWithdrawInTx(store, ownerId, mid, now);
           }
         }
         for (const eid of affectedSet) {

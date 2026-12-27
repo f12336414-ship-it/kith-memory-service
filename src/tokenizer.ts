@@ -115,8 +115,21 @@ const EN_STOP_WORDS = new Set([
   'explain', 'briefly', 'use', 'used', 'and', 'or',
 ]);
 
-const ZH_STOP_PHRASE_RE = /(?:简要说明原因|简要说明|说明原因|什么要求|有什么|是什么|为什么|怎么|如何|哪些|哪个|哪天|哪里|是否|有没有|告诉我|请告诉|帮我|一下|目前|现在|我们|你们|我的|你的|关于|以及|或者|还有|要求|明确|分别|具体|什么|怎样|怎么样|哪件|多少)/g;
+const ZH_STOP_PHRASE_RE = /(?:简要说明原因|简要说明|说明原因|什么要求|有什么|是什么|为什么|怎么|如何|哪些|哪个|哪天|哪里|是否|有没有|告诉我|请告诉|帮我|一下|目前|现在|我们|你们|我的|你的|关于|以及|或者|还有|要求|明确|分别|具体|什么|怎样|怎么样|哪件|多少|提到的|谈到的|讨论的|说的|聊的|问的|写的|讲的|那个|那次|当时|之前)/g;
 const ZH_PARTICLE_RE = /[的了呢吗啊吧把被给和与在是有用做我你他它这那个些]/g;
+
+function countCjkChars(raw: string): number {
+  return (raw.match(CJK_RUN_RE) ?? []).reduce((sum, r) => sum + Array.from(r).length, 0);
+}
+
+export function shouldTryRelaxedFtsFallback(rawQuery: string): boolean {
+  if (isNaturalLanguageQuery(rawQuery)) return true;
+  const trimmed = rawQuery.trim();
+  const origCjk = countCjkChars(trimmed);
+  if (origCjk < 3) return false;
+  const cleaned = trimmed.toLowerCase().replace(ZH_STOP_PHRASE_RE, ' ').replace(ZH_PARTICLE_RE, ' ');
+  return countCjkChars(cleaned) < origCjk && extractRelaxedQueryTokens(trimmed).length > 0;
+}
 
 export function isNaturalLanguageQuery(rawQuery: string): boolean {
   const trimmed = rawQuery.trim();
