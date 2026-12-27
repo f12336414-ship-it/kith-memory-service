@@ -203,3 +203,70 @@ test('Perf: preloaded CandidateWorksMap matches uncached resolveDirectiveTargets
     }
   });
 });
+
+test('P1 pass5: global-with-exclusion never suppresses excluded platform allow, and historical asOf hides future activeConstraints', async () => {
+  await withTemp(async ({ store, query, worker }) => {
+    store.appendEvents('owner_p4', 'kith', [
+      { sourceEventId: 'gx_allow_x', kind: 'chat.user', actor: 'user', body: '允许自动发布到 X', occurredAt: '2026-12-16T10:00:00Z', sensitivity: 'public', context: { workId: 'main' } },
+      { sourceEventId: 'gx_forbid_all', kind: 'chat.user', actor: 'user', body: '除了 X 之外，所有平台禁止自动发布', occurredAt: '2026-12-22T10:00:00Z', sensitivity: 'public', context: { workId: 'main' } },
+    ]);
+    await runIdle(worker);
+
+    const live = query.recall({ query: '自动发布', limit: 10 }, sup);
+    assert.ok(
+      live.items.some((i) => i.text.includes('允许自动发布到 X')),
+      `expected excluded X allow to stay visible, got items=${JSON.stringify(live.items)} suppressed=${JSON.stringify(live.suppressedStaleMemoryIds)}`
+    );
+    assert.equal(live.suppressedStaleMemoryIds.length, 0);
+
+    const hist = query.recall({ query: '自动发布', asOf: '2026-12-18T00:00:00Z', limit: 10 }, sup);
+    assert.equal(
+      hist.activeConstraints.some((c) => c.text.includes('禁止自动发布')),
+      false,
+      `future Dec 22 forbid leaked into Dec 18 asOf: ${JSON.stringify(hist.activeConstraints)}`
+    );
+  });
+});
+
+test('P1 pass5: scoped workHint forbid suppresses older main global allow without wiping unrelated main view', async () => {
+  await withTemp(async ({ store, query, worker }) => {
+    store.appendEvents('owner_p4', 'kith', [
+      { sourceEventId: 'sg_allow', kind: 'chat.user', actor: 'user', body: '以后所有平台允许自动发布', occurredAt: '2026-12-16T10:00:00Z', sensitivity: 'public', context: { workId: 'main' } },
+      { sourceEventId: 'sg_forbid_csdn', kind: 'chat.user', actor: 'user', body: '以后不要自动发布到 CSDN', occurredAt: '2026-12-22T10:00:00Z', sensitivity: 'public', context: { workId: 'ws:csdn-ops' } },
+    ]);
+    await runIdle(worker);
+
+    const csdn = query.recall({ query: '自动发布', workHint: 'ws:csdn-ops', limit: 10 }, sup);
+    assert.equal(
+      csdn.items.some((i) => i.text.includes('所有平台允许自动发布')),
+      false,
+      `expected ws:csdn-ops forbid to suppress global allow in ws:csdn-ops view, got ${JSON.stringify(csdn.items)}`
+    );
+    assert.ok(csdn.activeConstraints.some((c) => c.text.includes('不要自动发布')));
+
+    const mainView = query.recall({ query: '自动发布', limit: 10 }, sup);
+    assert.ok(mainView.items.some((i) => i.text.includes('所有平台允许自动发布')));
+  });
+});
+
+test('Perf pass5: timeline uses idx_events_owner_occurred_utc without temp B-tree and paginates accurately', async () => {
+  await withTemp(async ({ store, query }) => {
+    store.appendEvents('owner_p4', 'kith', [
+      { sourceEventId: 't1', kind: 'chat.user', actor: 'user', body: '第一条', occurredAt: '2026-12-10T01:00:00Z', sensitivity: 'public', context: { workId: 'main', conversationId: 'conv_a' } },
+      { sourceEventId: 't2', kind: 'chat.user', actor: 'user', body: '第二条', occurredAt: '2026-12-11T01:00:00Z', sensitivity: 'public', context: { workId: 'main', conversationId: 'conv_b' } },
+      { sourceEventId: 't3', kind: 'chat.user', actor: 'user', body: '第三条', occurredAt: '2026-12-12T01:00:00Z', sensitivity: 'public', context: { workId: 'main', conversationId: 'conv_a' } },
+    ]);
+    const plan = store.db.prepare(
+      `EXPLAIN QUERY PLAN SELECT e.* FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id WHERE e.owner_id = ? AND e.deleted_at IS NULL AND +e.seq <= ? ORDER BY strftime('%Y-%m-%dT%H:%M:%fZ', e.occurred_at) DESC, e.event_id DESC LIMIT ?`
+    ).all('owner_p4', 100, 10);
+    assert.ok(plan.some((r) => String(r.detail).includes('idx_events_owner_occurred_utc')), JSON.stringify(plan));
+    assert.equal(plan.some((r) => String(r.detail).includes('TEMP B-TREE')), false, JSON.stringify(plan));
+
+    const p1 = query.timeline({ limit: 1, order: 'desc', conversationId: 'conv_a' }, sup);
+    assert.equal(p1.events[0].sourceEventId, 't3');
+    assert.ok(p1.nextCursor);
+    const p2 = query.timeline({ limit: 1, order: 'desc', conversationId: 'conv_a', cursor: p1.nextCursor }, sup);
+    assert.equal(p2.events[0].sourceEventId, 't1');
+    assert.equal(p2.nextCursor, null);
+  });
+});

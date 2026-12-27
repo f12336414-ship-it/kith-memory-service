@@ -174,7 +174,7 @@ export function listApplicableActiveConstraints(
   ownerId: string,
   auth: AuthContext,
   workHint?: string,
-  opts?: { limit?: number }
+  opts?: { limit?: number; asOf?: string; knownAt?: string }
 ): ConstraintRecord[] {
   if (auth.restrictedNoPrivate) return [];
   const grantScopes = auth.grant && !auth.grant.allowedScopes.includes('*') ? auth.grant.allowedScopes : null;
@@ -198,6 +198,8 @@ export function listApplicableActiveConstraints(
   });
   const effWork = callerWork ?? workHint;
   const filtered = allowedRows.map(mapConstraintRow).filter((c) => {
+    if (opts?.asOf && compareOccurredAt(c.occurredAt, opts.asOf) > 0) return false;
+    if (opts?.knownAt && compareOccurredAt(c.recordedAt, opts.knownAt) > 0) return false;
     if (c.appliesTo === 'global' && effWork && c.excludedScopes.includes(effWork)) return false;
     if (grantScopes) {
       if (c.appliesTo !== 'global' && !grantScopes.includes(c.appliesTo)) return false;
@@ -216,13 +218,18 @@ export function constraintConflictsWithStatement(
   occurredAt: string,
   seq: number,
   text: string,
-  statementTargets?: readonly string[]
+  statementTargets?: readonly string[],
+  queryWorkScope?: string
 ): boolean {
   if (constraint.polarity !== 'forbid' || !isOccurredAfter(constraint.occurredAt, constraint.seq, occurredAt, seq)) return false;
   const effScope = scope ?? 'global';
-  if (constraint.appliesTo === 'global' && constraint.excludedScopes.includes(effScope)) return false;
+  if (constraint.appliesTo === 'global' && (
+    constraint.excludedScopes.includes(effScope)
+    || Boolean(statementTargets?.length && statementTargets.every((t) => constraint.excludedScopes.includes(t)))
+  )) return false;
   const scopeHit = scopesCompatible(constraint.appliesTo, effScope)
-    || Boolean((effScope === 'main' || effScope === 'global') && statementTargets?.includes(constraint.appliesTo));
+    || Boolean((effScope === 'main' || effScope === 'global') && statementTargets?.includes(constraint.appliesTo))
+    || Boolean(queryWorkScope && constraint.appliesTo === queryWorkScope && statementTargets?.includes('global'));
   if (!scopeHit) return false;
   if (!isPermissiveStatement(text)) return false;
   if (constraint.actionCategory !== 'general' && classifyActionCategory(text) === constraint.actionCategory) return true;
@@ -236,11 +243,12 @@ export function matchForbidConstraints(
   seq: number,
   text: string,
   triggeredIds?: Set<string>,
-  statementTargets?: readonly string[]
+  statementTargets?: readonly string[],
+  queryWorkScope?: string
 ): boolean {
   let hit = false;
   for (const c of forbidConstraints) {
-    if (constraintConflictsWithStatement(c, scope, occurredAt, seq, text, statementTargets)) {
+    if (constraintConflictsWithStatement(c, scope, occurredAt, seq, text, statementTargets, queryWorkScope)) {
       triggeredIds?.add(c.constraintId);
       hit = true;
     }

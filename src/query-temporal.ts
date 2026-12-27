@@ -155,3 +155,31 @@ export function searchAuthorizedWindowEvents(
   }
   return collected;
 }
+
+export function queryTimelineBatch(
+  store: MemoryCoreStore,
+  opts: {
+    ownerId: string; snapshotSeq: number; fromNorm: string | null; toNorm: string | null;
+    conversationId?: string; anchorAt: string | null; anchorId: string | null;
+    order: 'ASC' | 'DESC'; batchSize: number;
+  }
+): Array<Record<string, unknown>> {
+  const cmp = opts.order === 'ASC' ? '>' : '<';
+  // Unary + on e.seq stops SQLite from preferring idx_events_owner_seq + temp B-tree over idx_events_owner_occurred_utc.
+  const clauses = ['e.owner_id = ?', 'e.deleted_at IS NULL', '+e.seq <= ?'];
+  const params: Array<string | number> = [opts.ownerId, opts.snapshotSeq];
+  if (opts.fromNorm) { clauses.push(`${SQL_TS('e.occurred_at')} >= ?`); params.push(opts.fromNorm); }
+  if (opts.toNorm) { clauses.push(`${SQL_TS('e.occurred_at')} <= ?`); params.push(opts.toNorm); }
+  if (opts.conversationId) { clauses.push('c.conversation_id = ?'); params.push(opts.conversationId); }
+  if (opts.anchorAt !== null && opts.anchorId !== null) {
+    clauses.push(`(${SQL_TS('e.occurred_at')} ${cmp} ? OR (${SQL_TS('e.occurred_at')} = ? AND e.event_id ${cmp} ?))`);
+    params.push(opts.anchorAt, opts.anchorAt, opts.anchorId);
+  }
+  params.push(opts.batchSize);
+  return store.db.prepare(
+    `SELECT e.*, ${EVENT_CONTEXT_COLS}
+     FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id
+     WHERE ${clauses.join(' AND ')}
+     ORDER BY ${SQL_TS('e.occurred_at')} ${opts.order}, e.event_id ${opts.order} LIMIT ?`
+  ).all(...params) as Array<Record<string, unknown>>;
+}

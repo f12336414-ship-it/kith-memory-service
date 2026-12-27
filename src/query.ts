@@ -1,7 +1,7 @@
 import { constraintRelevantToRecall, isOccurredAfter, listApplicableActiveConstraints, loadCandidateWorks, matchForbidConstraints, resolveDirectiveTargets, type CandidateWorksMap } from './constraints.js';
 import { directiveConflictsWithMemory, extractTopicTokens, hasTopicOverlap, isPermissiveStatement, isRestrictiveDirective, scopesCompatible } from './directives.js';
 import { collectUnextractedTailFromStore, isNewerMemoryRevision, matchesMemoryTemporal, searchFtsWithFallback } from './query-fts.js';
-import { filterHistoricalSourceEventIds, isLatestMemoryAtKnownAt, matchesEventTemporal, normalizeIsoUtc, SQL_TS, taskEventPriority } from './query-temporal.js';
+import { filterHistoricalSourceEventIds, isLatestMemoryAtKnownAt, matchesEventTemporal, normalizeIsoUtc, queryTimelineBatch, taskEventPriority } from './query-temporal.js';
 import { canReadArtifact, canReadEventRecord, canReadMemoryRecord, canUseSidecarReflect, sameCompartmentOrGlobal } from './query-access.js';
 import {
   applyBudget, clampSidecarBudgetMs, computeTimelineFilterHash, constraintToItem, decodeTimelineCursor,
@@ -9,9 +9,9 @@ import {
   isPlaybookKind, lifecycleStatusForKind, memoryToItem, passesSidecarGate, type ReflectRequest,
   type ReflectResponse, runSidecarWithBudget, sidecarRankScore, synthesizeLocalReflection, traceProvenanceFromStore,
 } from './query-helpers.js';
-import { EVENT_CONTEXT_COLS } from './row-mappers.js';
 import type { SidecarCallStatus, SidecarEngineAdapter, SidecarTelemetryTracker } from './sidecar.js';
-import { mapEventRow, type MemoryCoreStore } from './store.js';
+import type { MemoryCoreStore } from './store.js';
+import { mapEventRow } from './store.js';
 import type { AuthContext, EntityKind, EventRecord, MemoryRecord, RecallItem, RecallRequest, RecallResponse, SidecarCandidate, SourceRequest, TimelineRequest } from './types.js';
 import { MemoryError } from './types.js';
 
@@ -78,8 +78,9 @@ export class MemoryQueryEngine {
       }
     }
 
-    const activeConstraints = listApplicableActiveConstraints(this.store, ownerId, auth, workHint);
+    const activeConstraints = listApplicableActiveConstraints(this.store, ownerId, auth, workHint, { asOf: req.asOf, knownAt: req.knownAt });
     const forbidConstraints = activeConstraints.filter((c) => c.polarity === 'forbid');
+    const queryWorkScope = auth.role === 'work-scoped-reader' ? auth.workId : workHint;
     const triggeredConstraintIds = new Set<string>();
     let cachedWorks: CandidateWorksMap | null = null;
     const getWorks = () => (cachedWorks ??= loadCandidateWorks(this.store.db, ownerId));
@@ -88,7 +89,7 @@ export class MemoryQueryEngine {
       if (!ev.body || !isPermissiveStatement(ev.body)) return false;
       const evScope = ev.context?.workId ?? 'global';
       const stmtTargets = resolveDirectiveTargets(this.store.db, ownerId, evScope, ev.body, getWorks()).targets;
-      if (matchForbidConstraints(forbidConstraints, evScope, ev.occurredAt, ev.seq, ev.body, recordTrigger ? triggeredConstraintIds : undefined, stmtTargets)) return true;
+      if (matchForbidConstraints(forbidConstraints, evScope, ev.occurredAt, ev.seq, ev.body, recordTrigger ? triggeredConstraintIds : undefined, stmtTargets, queryWorkScope)) return true;
       const evTokens = extractTopicTokens(ev.body);
       return activeDirectives.some((d) => {
         if (!isOccurredAfter(d.occurredAt, d.seq, ev.occurredAt, ev.seq) || !isRestrictiveDirective(d.body ?? '')) return false;
@@ -120,7 +121,7 @@ export class MemoryQueryEngine {
         const memSeq = effectiveMemorySeq(this.store, ownerId, entry.memory);
         const memOccurredAt = effectiveMemoryOccurredAt(this.store, ownerId, entry.memory);
         const memTargets = resolveDirectiveTargets(this.store.db, ownerId, entry.memory.appliesTo, memText, getWorks()).targets;
-        const hitConstraint = matchForbidConstraints(forbidConstraints, entry.memory.appliesTo, memOccurredAt, memSeq, memText, triggeredConstraintIds, memTargets);
+        const hitConstraint = matchForbidConstraints(forbidConstraints, entry.memory.appliesTo, memOccurredAt, memSeq, memText, triggeredConstraintIds, memTargets, queryWorkScope);
         const hitDirective = activeDirectives.some((d) => {
           if (directiveConflictsWithMemory(d.body ?? '', d.context?.workId, d.occurredAt, d.seq, { ...entry.memory!, seq: memSeq, occurredAt: memOccurredAt })) return true;
           if (!isOccurredAfter(d.occurredAt, d.seq, memOccurredAt, memSeq) || !isRestrictiveDirective(d.body ?? '') || !isPermissiveStatement(memText)) return false;
@@ -215,18 +216,11 @@ export class MemoryQueryEngine {
     const anchorNorm = normalizeIsoUtc(parsedCursor?.occurredAt) ?? null;
     let anchorAt = anchorNorm;
     let anchorId = parsedCursor?.eventId ?? null;
-    const cmp = order === 'ASC' ? '>' : '<';
-    const stmt = this.store.db.prepare(
-      `SELECT e.*, ${EVENT_CONTEXT_COLS}
-       FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id
-       WHERE e.owner_id = ? AND e.deleted_at IS NULL AND e.seq <= ?
-         AND (? IS NULL OR ${SQL_TS('e.occurred_at')} >= ?) AND (? IS NULL OR ${SQL_TS('e.occurred_at')} <= ?)
-         AND (? IS NULL OR c.conversation_id = ?)
-         AND (? IS NULL OR ${SQL_TS('e.occurred_at')} ${cmp} ? OR (${SQL_TS('e.occurred_at')} = ? AND e.event_id ${cmp} ?))
-       ORDER BY ${SQL_TS('e.occurred_at')} ${order}, e.event_id ${order} LIMIT ?`
-    );
     while (events.length <= limit) {
-      const rows = stmt.all(auth.ownerId, snapshotSeq, fromNorm, fromNorm, toNorm, toNorm, req.conversationId ?? null, req.conversationId ?? null, anchorAt, anchorAt, anchorAt, anchorId, batchSize) as Array<Record<string, unknown>>;
+      const rows = queryTimelineBatch(this.store, {
+        ownerId: auth.ownerId, snapshotSeq, fromNorm, toNorm,
+        conversationId: req.conversationId, anchorAt, anchorId, order, batchSize,
+      });
       if (rows.length === 0) break;
       for (const row of rows) {
         const ev = mapEventRow(row);
