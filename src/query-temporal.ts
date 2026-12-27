@@ -11,6 +11,11 @@ import type { AuthContext, EventRecord, MemoryRecord, RecallItem, RecallRequest 
 
 export const SQL_TS = (col: string): string => `strftime('%Y-%m-%dT%H:%M:%fZ', ${col})`;
 
+export const TASK_EVENT_PRIORITY_SQL =
+  `CASE WHEN e.kind IN ('task.receipt', 'task.status', 'mission.status', 'mission.node_status') THEN 0`
+  + ` WHEN e.kind LIKE 'task.%' OR e.kind LIKE 'mission.%' OR (e.kind = 'chat.system' AND e.body LIKE '[后台任务回执 %') THEN 1`
+  + ` ELSE 2 END ASC`;
+
 export function taskEventPriority(item: { kind?: string; text?: string }): number {
   const k = item.kind ?? '';
   if (k === 'task.receipt' || k === 'task.status' || k === 'mission.status' || k === 'mission.node_status') return 0;
@@ -128,9 +133,7 @@ export function searchAuthorizedWindowEvents(
   if (req.knownAt) { clauses.push(`${SQL_TS('e.recorded_at')} <= ?`); baseParams.push(normalizeIsoUtc(req.knownAt)!); }
   const scope = buildEventScopeClause(auth, workHint);
   const sens = buildSensitivityClause(auth, 'e.sensitivity');
-  const orderPrefix = req.preferTaskEvents
-    ? `CASE WHEN e.kind IN ('task.receipt', 'task.status', 'mission.status', 'mission.node_status') THEN 0 WHEN e.kind LIKE 'task.%' OR e.kind LIKE 'mission.%' OR (e.kind = 'chat.system' AND e.body LIKE '[后台任务回执 %') THEN 1 ELSE 2 END ASC, `
-    : '';
+  const orderPrefix = req.preferTaskEvents ? `${TASK_EVENT_PRIORITY_SQL}, ` : '';
   const sql = `SELECT e.*, ${EVENT_CONTEXT_COLS}
     FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id
     WHERE ${clauses.join(' AND ')} ${scope.sql} ${sens.sql}

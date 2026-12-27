@@ -196,6 +196,22 @@ export function effectiveMemorySeq(store: MemoryCoreStore, ownerId: string, m: M
   return row && row.max_seq !== null ? Number(row.max_seq) : m.seq;
 }
 
+export function effectiveMemoryOccurredAt(store: MemoryCoreStore, ownerId: string, m: MemoryRecord): string {
+  let best = m.validFrom;
+  let bestMs = Date.parse(best);
+  if (m.sourceEventIds.length === 0) return best;
+  const placeholders = m.sourceEventIds.map(() => '?').join(', ');
+  const rows = store.db.prepare(
+    `SELECT occurred_at FROM events WHERE owner_id = ? AND event_id IN (${placeholders})`
+  ).all(ownerId, ...m.sourceEventIds) as Array<{ occurred_at: string }>;
+  for (const r of rows) {
+    const ms = Date.parse(r.occurred_at);
+    const newer = Number.isFinite(ms) && Number.isFinite(bestMs) ? ms > bestMs : r.occurred_at > best;
+    if (newer) { best = r.occurred_at; bestMs = ms; }
+  }
+  return best;
+}
+
 export function traceProvenanceFromStore(store: MemoryCoreStore, ownerId: string, startKind: EntityKind, startId: string, maxDepth = 6) {
   const visited = new Set<string>([`${startKind}:${startId}`]);
   const edges: Array<{ fromKind: string; fromId: string; type: string; toKind: string; toId: string }> = [];

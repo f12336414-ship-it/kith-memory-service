@@ -30,8 +30,10 @@ function scopeTokensFor(workId: string, alias?: string | null, title?: string | 
   return [...out];
 }
 
-function loadCandidateWorks(db: DatabaseSync, ownerId: string): Map<string, { alias?: string | null; title?: string | null }> {
-  const candidates = new Map<string, { alias?: string | null; title?: string | null }>();
+export type CandidateWorksMap = Map<string, { alias?: string | null; title?: string | null }>;
+
+export function loadCandidateWorks(db: DatabaseSync, ownerId: string): CandidateWorksMap {
+  const candidates: CandidateWorksMap = new Map();
   const addWork = (wid: unknown, alias?: unknown, title?: unknown) => {
     const id = typeof wid === 'string' ? wid.trim() : '';
     if (!id || id === 'main' || id === 'global') return;
@@ -79,10 +81,11 @@ export function resolveDirectiveTargets(
   db: DatabaseSync,
   ownerId: string,
   originWorkId: string | undefined | null,
-  body: string
+  body: string,
+  preloadedWorks?: CandidateWorksMap
 ): { targets: string[]; excludedScopes: string[] } {
   const origin = originWorkId?.trim();
-  const candidates = loadCandidateWorks(db, ownerId);
+  const candidates = preloadedWorks ?? loadCandidateWorks(db, ownerId);
   const { excludedText, mainText } = splitExclusionClause(body);
   const excludedScopes = excludedText ? matchScopesInText(excludedText, candidates) : [];
   const excludedSet = new Set(excludedScopes);

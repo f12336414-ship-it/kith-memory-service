@@ -15,6 +15,7 @@ import {
   parseIsoMs,
   searchAuthorizedWindowEvents,
   SQL_TS,
+  TASK_EVENT_PRIORITY_SQL,
 } from './query-temporal.js';
 import { EVENT_CONTEXT_COLS } from './row-mappers.js';
 import { normalizeCompartment } from './sensitivity.js';
@@ -184,7 +185,7 @@ export function searchAuthorizedFtsEvents(
     JOIN events e ON e.event_id = f.event_id
     LEFT JOIN event_context c ON c.event_id = e.event_id
     WHERE ${clauses.join(' AND ')} ${scope.sql} ${sens.sql}
-    ORDER BY bm25(events_fts) LIMIT ? OFFSET ?`;
+    ORDER BY ${req.preferTaskEvents ? `${TASK_EVENT_PRIORITY_SQL}, ` : ''}bm25(events_fts) LIMIT ? OFFSET ?`;
 
   try {
     const stmt = store.db.prepare(sql);
@@ -229,7 +230,7 @@ export function collectUnextractedTailFromStore(
   const sens = buildSensitivityClause(auth, 'e.sensitivity');
   const tempSql = tempClauses.length > 0 ? ` AND ${tempClauses.join(' AND ')}` : '';
   const baseSql = `SELECT e.*, ${EVENT_CONTEXT_COLS} FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id WHERE e.owner_id = ? AND e.seq > ? AND e.deleted_at IS NULL AND e.body IS NOT NULL${tempSql} ${sens.sql}`;
-  const dirRows = store.db.prepare(`${baseSql} AND e.is_directive = 1 ORDER BY e.seq DESC LIMIT 200`).all(ownerId, extractedThrough, ...tempParams, ...sens.params) as Array<Record<string, unknown>>;
+  const dirRows = store.db.prepare(`${baseSql} AND e.is_directive = 1 ORDER BY ${SQL_TS('e.occurred_at')} DESC, e.seq DESC LIMIT 200`).all(ownerId, extractedThrough, ...tempParams, ...sens.params) as Array<Record<string, unknown>>;
   const seenTopicSets: Array<{ scope: string; tokens: Set<string> }> = [];
   for (const row of dirRows) {
     const ev = mapEventRow(row);

@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
-  extractConstraintSummary, resolveDirectiveTargets, resolveTargetScopesForDirective,
+  extractConstraintSummary, loadCandidateWorks, resolveDirectiveTargets,
+  resolveTargetScopesForDirective, type CandidateWorksMap,
 } from './constraint-scopes.js';
 import {
   classifyActionCategory, classifyEnforcement, extractTopicTokens, hasTopicOverlap,
@@ -17,7 +18,8 @@ import type {
   EntityKind, IngestMode, RecallItem,
 } from './types.js';
 
-export { extractConstraintSummary, resolveDirectiveTargets, resolveTargetScopesForDirective };
+export { extractConstraintSummary, loadCandidateWorks, resolveDirectiveTargets, resolveTargetScopesForDirective };
+export type { CandidateWorksMap };
 
 interface MemoryCoreStore {
   readonly db: DatabaseSync;
@@ -32,11 +34,16 @@ function enforcementRank(raw: unknown, polarity?: unknown): number {
   return polarity === 'allow' ? 1 : 3;
 }
 
-function compareOccurredAt(a: string, b: string): number {
+export function compareOccurredAt(a: string, b: string): number {
   const ta = Date.parse(a);
   const tb = Date.parse(b);
-  if (!Number.isNaN(ta) && !Number.isNaN(tb)) return ta - tb;
+  if (Number.isFinite(ta) && Number.isFinite(tb)) return ta - tb;
   return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+export function isOccurredAfter(newerAt: string, newerSeq: number, olderAt: string, olderSeq: number): boolean {
+  const cmp = compareOccurredAt(newerAt, olderAt);
+  return cmp > 0 || (cmp === 0 && newerSeq > olderSeq);
 }
 
 function parseExcludedScopes(raw: unknown): string[] {
@@ -206,11 +213,12 @@ export function listApplicableActiveConstraints(
 export function constraintConflictsWithStatement(
   constraint: ConstraintRecord,
   scope: string | undefined | null,
+  occurredAt: string,
   seq: number,
   text: string,
   statementTargets?: readonly string[]
 ): boolean {
-  if (constraint.polarity !== 'forbid' || constraint.seq <= seq) return false;
+  if (constraint.polarity !== 'forbid' || !isOccurredAfter(constraint.occurredAt, constraint.seq, occurredAt, seq)) return false;
   const effScope = scope ?? 'global';
   if (constraint.appliesTo === 'global' && constraint.excludedScopes.includes(effScope)) return false;
   const scopeHit = scopesCompatible(constraint.appliesTo, effScope)
@@ -224,6 +232,7 @@ export function constraintConflictsWithStatement(
 export function matchForbidConstraints(
   forbidConstraints: readonly ConstraintRecord[],
   scope: string | undefined | null,
+  occurredAt: string,
   seq: number,
   text: string,
   triggeredIds?: Set<string>,
@@ -231,7 +240,7 @@ export function matchForbidConstraints(
 ): boolean {
   let hit = false;
   for (const c of forbidConstraints) {
-    if (constraintConflictsWithStatement(c, scope, seq, text, statementTargets)) {
+    if (constraintConflictsWithStatement(c, scope, occurredAt, seq, text, statementTargets)) {
       triggeredIds?.add(c.constraintId);
       hit = true;
     }

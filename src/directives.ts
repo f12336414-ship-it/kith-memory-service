@@ -177,10 +177,17 @@ export function scopesCompatible(directiveWorkId: string | undefined | null, mem
 export function directiveConflictsWithMemory(
   directiveBody: string,
   directiveWorkId: string | undefined | null,
+  directiveOccurredAt: string,
   directiveSeq: number,
-  memory: { subject: string; value: string; appliesTo: string; seq: number }
+  memory: { subject: string; value: string; appliesTo: string; seq: number; validFrom: string; occurredAt?: string }
 ): boolean {
-  if (directiveSeq <= memory.seq) return false;
+  const memAt = memory.occurredAt ?? memory.validFrom;
+  const ta = Date.parse(directiveOccurredAt);
+  const tb = Date.parse(memAt);
+  const cmp = Number.isFinite(ta) && Number.isFinite(tb)
+    ? ta - tb
+    : (directiveOccurredAt < memAt ? -1 : (directiveOccurredAt > memAt ? 1 : 0));
+  if (cmp < 0 || (cmp === 0 && directiveSeq <= memory.seq)) return false;
   if (!scopesCompatible(directiveWorkId, memory.appliesTo)) return false;
   if (!isRestrictiveDirective(directiveBody)) return false;
   if (!isPermissiveStatement(`${memory.subject} ${memory.value}`)) return false;
