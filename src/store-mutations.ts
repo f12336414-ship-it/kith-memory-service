@@ -1,6 +1,6 @@
 import type { BlobStore } from './blob-store.js';
 import { withdrawConstraintsForEvents } from './constraints.js';
-import { computeEventTombstoneHashes, findCanonicalSiblingEventIdsInTx } from './event-identity.js';
+import { computeEventTombstoneEntries, findCanonicalSiblingEventIdsInTx } from './event-identity.js';
 import {
   correctMemoryNoTx,
   createMemoryNoTx,
@@ -109,7 +109,7 @@ export function forgetSourceInTx(store: ForgetStorePort, ownerId: string, req: F
           ).get(ownerId, eid) as Record<string, unknown> | undefined;
           if (!ev) continue;
           affectedEventIds.push(eid);
-          const hashes = computeEventTombstoneHashes({
+          const entries = computeEventTombstoneEntries({
             ownerId,
             sourceId: ev.source_id as string,
             sourceEventId: ev.source_event_id as string,
@@ -121,13 +121,17 @@ export function forgetSourceInTx(store: ForgetStorePort, ownerId: string, req: F
             turnId: ev.turn_id as string | null,
             originMessageId: ev.origin_message_id as string | null,
           });
-          const primaryHash = hashes[0] ?? sha256Hex(`${ownerId}|${String(ev.source_id)}|${String(ev.source_event_id)}`);
+          const primaryHash = entries.find((e) => e.keyKind === 'primary')?.hash
+            ?? entries[0]?.hash
+            ?? sha256Hex(`${ownerId}|${String(ev.source_id)}|${String(ev.source_event_id)}`);
           store.db.prepare('UPDATE events SET body = NULL, metadata_json = NULL, extensions_json = NULL, critical_extensions_json = NULL, deleted_at = ? WHERE owner_id = ? AND event_id = ?').run(now, ownerId, eid);
           store.db.prepare('DELETE FROM events_fts WHERE owner_id = ? AND event_id = ?').run(ownerId, eid);
-          const insTomb = store.db.prepare('INSERT OR REPLACE INTO tombstones (owner_id, key_hash, target_kind, target_id, operation_id, recorded_at) VALUES (?, ?, ?, ?, ?, ?)');
-          for (const h of hashes) {
-            if (!tombstoneHashes.includes(h)) tombstoneHashes.push(h);
-            insTomb.run(ownerId, h, 'event', eid, req.operationId, now);
+          const insTomb = store.db.prepare(
+            'INSERT OR REPLACE INTO tombstones (owner_id, key_hash, target_kind, target_id, operation_id, recorded_at, key_kind, origin_msg_hash, turn_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+          );
+          for (const entry of entries) {
+            if (!tombstoneHashes.includes(entry.hash)) tombstoneHashes.push(entry.hash);
+            insTomb.run(ownerId, entry.hash, 'event', eid, req.operationId, now, entry.keyKind, entry.originMsgHash, entry.turnHash);
           }
           const arts = store.db.prepare(`SELECT to_id FROM relations WHERE owner_id = ? AND from_kind = 'event' AND from_id = ? AND to_kind = 'artifact'`).all(ownerId, eid) as Array<{ to_id: string }>;
           for (const a of arts) candidateArtifactIds.add(a.to_id);

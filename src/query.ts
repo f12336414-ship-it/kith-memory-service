@@ -1,4 +1,4 @@
-import { constraintConflictsWithStatement, listApplicableActiveConstraints } from './constraints.js';
+import { constraintRelevantToRecall, listApplicableActiveConstraints, matchForbidConstraints } from './constraints.js';
 import { directiveConflictsWithMemory, extractTopicTokens, hasTopicOverlap, isPermissiveStatement, isRestrictiveDirective, scopesCompatible } from './directives.js';
 import { collectUnextractedTailFromStore, isNewerMemoryRevision, matchesMemoryTemporal, searchAuthorizedFtsEvents, searchAuthorizedFtsMemories } from './query-fts.js';
 import { canReadArtifact, canReadEventRecord, canReadMemoryRecord, canUseSidecarReflect, sameCompartmentOrGlobal } from './query-access.js';
@@ -94,11 +94,12 @@ export class MemoryQueryEngine {
 
     const activeConstraints = listApplicableActiveConstraints(this.store, ownerId, auth, workHint);
     const forbidConstraints = activeConstraints.filter((c) => c.polarity === 'forbid');
+    const triggeredConstraintIds = new Set<string>();
     const { recentUnextractedEvents: rawUnextracted, activeDirectives } = collectUnextractedTailFromStore(this.store, ownerId, state.extractedThrough, committedSeq, auth, workHint, { asOf: req.asOf, knownAt: req.knownAt });
-    const isSuppressedEvent = (ev: EventRecord): boolean => {
+    const isSuppressedEvent = (ev: EventRecord, recordTrigger: boolean): boolean => {
       if (!ev.body || !isPermissiveStatement(ev.body)) return false;
       const evScope = ev.context?.workId ?? 'global';
-      if (forbidConstraints.some((c) => constraintConflictsWithStatement(c, evScope, ev.seq, ev.body!))) return true;
+      if (matchForbidConstraints(forbidConstraints, evScope, ev.seq, ev.body, recordTrigger ? triggeredConstraintIds : undefined)) return true;
       const evTokens = extractTopicTokens(ev.body);
       return activeDirectives.some((d) => d.seq > ev.seq && scopesCompatible(d.context?.workId, evScope) && isRestrictiveDirective(d.body ?? '') && hasTopicOverlap(extractTopicTokens(d.body ?? ''), evTokens));
     };
@@ -106,7 +107,7 @@ export class MemoryQueryEngine {
     const recentUnextractedEvents = isHistorical ? rawUnextracted : rawUnextracted.filter((it) => {
       if (!isPermissiveStatement(it.text)) return true;
       const ev = this.store.getEventById(ownerId, it.id);
-      return ev ? !isSuppressedEvent(ev) : true;
+      return ev ? !isSuppressedEvent(ev, false) : true;
     });
     const bestMem = !req.asOf && req.knownAt ? new Map<string, MemoryRecord>() : null;
     if (bestMem) {
@@ -123,20 +124,22 @@ export class MemoryQueryEngine {
       if (entry.memory && !isHistorical) {
         const memText = `${entry.memory.subject} ${entry.memory.value}`;
         const memSeq = effectiveMemorySeq(this.store, ownerId, entry.memory);
-        const hitConstraint = forbidConstraints.some((c) => constraintConflictsWithStatement(c, entry.memory!.appliesTo, memSeq, memText));
+        const hitConstraint = matchForbidConstraints(forbidConstraints, entry.memory.appliesTo, memSeq, memText, triggeredConstraintIds);
         const hitDirective = activeDirectives.some((d) => directiveConflictsWithMemory(d.body ?? '', d.context?.workId, d.seq, { ...entry.memory!, seq: memSeq }));
         if (hitConstraint || hitDirective) { suppressedStaleMemoryIds.push(entry.memory.memoryId); continue; }
       }
-      if (entry.event && !isHistorical && isSuppressedEvent(entry.event)) {
+      if (entry.event && !isHistorical && isSuppressedEvent(entry.event, true)) {
         suppressedStaleMemoryIds.push(entry.event.eventId);
         continue;
       }
       filteredItems.push(entry.item);
     }
 
+    const items = applyBudget(dedupRecallItems(filteredItems), limit, maxChars);
+    const relevantConstraints = forbidConstraints.filter((c) => constraintRelevantToRecall(c, req.query, triggeredConstraintIds, items));
     return {
-      items: applyBudget(dedupRecallItems(filteredItems), limit, maxChars),
-      activeConstraints: forbidConstraints.map(constraintToItem),
+      items,
+      activeConstraints: relevantConstraints.map(constraintToItem),
       recentUnextractedEvents, suppressedStaleMemoryIds,
       committedSeq, indexedThrough: state.indexedThrough, extractedThrough: state.extractedThrough,
       indexLagSeq, tailScanned, engineStatus, degraded, ...sidecarMeta,

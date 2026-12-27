@@ -115,7 +115,9 @@ export function buildTombstoneCheckpoint(store: MemoryCoreStore): TombstoneCheck
 }
 
 export function exportTombstoneLog(store: MemoryCoreStore, outPath: string): number {
-  const rows = store.db.prepare('SELECT owner_id, key_hash, target_kind, target_id, operation_id, recorded_at FROM tombstones ORDER BY recorded_at ASC').all();
+  const rows = store.db.prepare(
+    'SELECT owner_id, key_hash, target_kind, target_id, operation_id, recorded_at, key_kind, origin_msg_hash, turn_hash FROM tombstones ORDER BY recorded_at ASC'
+  ).all();
   fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
   writeJsonl(outPath, rows);
   return rows.length;

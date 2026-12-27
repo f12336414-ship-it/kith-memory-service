@@ -75,6 +75,17 @@ test('P0 regressions: memory_correct, constraints, and digests sensitivity isola
         body: '普通私有证据内容',
         occurredAt: '2026-12-26T08:02:00Z', sensitivity: 'private',
       },
+      {
+        sourceEventId: 'ev:pub:1', kind: 'chat.user', actor: 'user',
+        body: '不要删除 PUBLIC_ARCHIVE_POLICY 归档',
+        occurredAt: '2026-12-26T08:03:00Z', sensitivity: 'public',
+      },
+      {
+        sourceEventId: 'ev:ws:1', kind: 'chat.user', actor: 'user',
+        body: '不要自动发布 CSDN_LOCAL_POLICY 文章',
+        occurredAt: '2026-12-26T08:04:00Z', sensitivity: 'private',
+        context: { workId: 'ws:csdn-ops' },
+      },
     ]);
     const sensEvId = evRes[0].eventId;
     const privEvId = evRes[2].eventId;
@@ -126,7 +137,9 @@ test('P0 regressions: memory_correct, constraints, and digests sensitivity isola
       headers: { Authorization: `Bearer ${workerTok}` },
     })).json();
     assert.equal(wsCst.constraints.some((c) => c.summary.includes('SENSITIVE_VAULT_KEY')), false);
-    assert.equal(wsCst.constraints.some((c) => c.summary.includes('NORMAL_TEAM_BUDGET')), true);
+    assert.equal(wsCst.constraints.some((c) => c.summary.includes('NORMAL_TEAM_BUDGET')), false, 'Main private constraint must never leak to work-scoped-reader');
+    assert.equal(wsCst.constraints.some((c) => c.summary.includes('PUBLIC_ARCHIVE_POLICY')), true);
+    assert.equal(wsCst.constraints.some((c) => c.summary.includes('CSDN_LOCAL_POLICY')), true);
 
     const hcRecall = JSON.parse((await rpc(daemon.url, hcTok, 'tools/call', {
       name: 'memory_recall', arguments: { query: 'NORMAL_TEAM_BUDGET' },

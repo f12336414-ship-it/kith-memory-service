@@ -20,7 +20,7 @@ import {
 } from './archive-helpers.js';
 import { bumpDatasetEpoch, getDatasetInfo } from './dataset-lineage.js';
 import { isDirectiveEvent } from './directives.js';
-import { isArchivedEventTombstoned } from './event-identity.js';
+import { buildTombstoneLookup, isArchivedEventTombstoned } from './event-identity.js';
 import { importArchiveMemoriesWithClosureInTx, regenerateMemoryFromEvidenceInTx } from './memory-regenerate.js';
 import { EVENT_CONTEXT_COLS } from './row-mappers.js';
 import { SCHEMA_VERSION } from './schema.js';
@@ -194,6 +194,7 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
   const store = new MemoryCoreStore(targetDataDir);
   try {
     const tombSet = new Set(tombstones.map((t) => `${t.owner_id}|${t.key_hash}`));
+    const tombLookup = buildTombstoneLookup(tombstones);
     const tombstonedEventKeys = new Set(
       tombstones.filter((t) => t.target_kind === 'event' && t.target_id).map((t) => `${t.owner_id}|${t.target_id}`)
     );
@@ -214,8 +215,8 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
       idRows.forEach((row, idx) => importIdentityRow(store, row, idx));
       importDelegationTables(store, resolved);
       for (const t of tombstones) {
-        store.db.prepare('INSERT OR REPLACE INTO tombstones (owner_id, key_hash, target_kind, target_id, operation_id, recorded_at) VALUES (?, ?, ?, ?, ?, ?)')
-          .run(String(t.owner_id), String(t.key_hash), String(t.target_kind), String(t.target_id), (t.operation_id ?? null) as string | null, String(t.recorded_at ?? nowIso));
+        store.db.prepare('INSERT OR REPLACE INTO tombstones (owner_id, key_hash, target_kind, target_id, operation_id, recorded_at, key_kind, origin_msg_hash, turn_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+          .run(String(t.owner_id), String(t.key_hash), String(t.target_kind), String(t.target_id), (t.operation_id ?? null) as string | null, String(t.recorded_at ?? nowIso), (t.key_kind ?? null) as string | null, (t.origin_msg_hash ?? null) as string | null, (t.turn_hash ?? null) as string | null);
       }
       for (const [idx, art] of readJsonl<Record<string, unknown>>(path.join(resolved, 'artifacts.jsonl')).entries()) {
         const digest = String(art.digest);
@@ -230,7 +231,7 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
       }
       for (const [idx, ev] of readJsonl<Record<string, unknown>>(path.join(resolved, 'events.jsonl')).entries()) {
         const evKey = `${ev.owner_id}|${ev.event_id}`;
-        const deleted = Boolean(ev.deleted_at) || tombstonedEventKeys.has(evKey) || isArchivedEventTombstoned(ev, tombSet);
+        const deleted = Boolean(ev.deleted_at) || tombstonedEventKeys.has(evKey) || isArchivedEventTombstoned(ev, tombLookup);
         if (deleted) {
           suppressedTombstones += 1;
           deletedEventIds.add(String(ev.event_id));

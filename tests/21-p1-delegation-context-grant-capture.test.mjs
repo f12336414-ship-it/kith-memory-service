@@ -61,7 +61,7 @@ test('P1.1: schema migration v2 -> v3 adds delegation tables and event_context l
 
     const store = new MemoryCoreStore(migDir);
     try {
-      assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 3);
+      assert.ok(Number(store.db.prepare('PRAGMA user_version').get().user_version) >= 3);
       const tables = new Set(
         store.db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all().map((r) => r.name)
       );

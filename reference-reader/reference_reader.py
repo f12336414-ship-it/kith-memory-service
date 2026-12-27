@@ -236,6 +236,45 @@ def build_tombstone_set(tombstones: list[dict[str, Any]]) -> set[tuple[str, str]
     return out
 
 
+def build_tombstone_index(
+    tombstones: list[dict[str, Any]],
+) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    out: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in tombstones:
+        owner_id = row.get("owner_id")
+        key_hash = row.get("key_hash")
+        if isinstance(owner_id, str) and isinstance(key_hash, str):
+            out.setdefault((owner_id, key_hash.lower()), []).append(row)
+    return out
+
+
+def tombstone_row_matches_candidate(
+    tomb_row: dict[str, Any],
+    cand_origin_hash: str | None,
+    cand_turn_hash: str | None,
+) -> bool:
+    kind = _norm_id_part(tomb_row.get("key_kind"))
+    if not kind or kind in ("primary", "canonical_msg"):
+        return True
+    tomb_origin = _norm_id_part(tomb_row.get("origin_msg_hash"))
+    if tomb_origin:
+        tomb_origin = tomb_origin.lower()
+    if kind == "canonical_turn_body":
+        if tomb_origin and cand_origin_hash and tomb_origin != cand_origin_hash:
+            return False
+        return True
+    if kind == "canonical_utterance":
+        if tomb_origin and cand_origin_hash and tomb_origin != cand_origin_hash:
+            return False
+        tomb_turn = _norm_id_part(tomb_row.get("turn_hash"))
+        if tomb_turn:
+            tomb_turn = tomb_turn.lower()
+        if tomb_turn and cand_turn_hash and tomb_turn != cand_turn_hash:
+            return False
+        return True
+    return True
+
+
 CHAT_STREAM_KINDS: frozenset[str] = frozenset({
     "chat.user",
     "chat.assistant",
@@ -272,37 +311,48 @@ def _norm_utterance_body(value: Any) -> str | None:
     return normalized if normalized else None
 
 
-def is_event_tombstoned(ev: dict[str, Any], tomb_set: set[tuple[str, str]]) -> bool:
-    owner_id = str(ev.get("owner_id", ""))
-    source_id = str(ev.get("source_id", ""))
-    source_event_id = str(ev.get("source_event_id", ""))
-    key_hash = sha256_text(f"{owner_id}|{source_id}|{source_event_id}")
-    if (owner_id, key_hash) in tomb_set:
-        return True
+def is_event_tombstoned(
+    ev: dict[str, Any],
+    tomb_lookup: dict[tuple[str, str], list[dict[str, Any]]] | set[tuple[str, str]],
+) -> bool:
+    owner_id = _norm_id_part(ev.get("owner_id"))
+    if not owner_id:
+        return False
+    origin_msg_id = _norm_id_part(ev.get("origin_message_id"))
+    turn_id = _norm_id_part(ev.get("turn_id"))
+    cand_origin_hash = sha256_text(origin_msg_id) if origin_msg_id else None
+    cand_turn_hash = sha256_text(turn_id) if turn_id else None
+
+    hashes: list[str] = []
+    source_id = _norm_id_part(ev.get("source_id"))
+    source_event_id = _norm_id_part(ev.get("source_event_id"))
+    if source_id and source_event_id:
+        hashes.append(sha256_text(f"{owner_id}|{source_id}|{source_event_id}"))
+
     conv_id = _norm_id_part(ev.get("conversation_id"))
     actor_raw = _norm_id_part(ev.get("actor"))
-    if not conv_id or not actor_raw:
-        return False
-    actor = actor_raw.lower()
-    origin_msg_id = _norm_id_part(ev.get("origin_message_id"))
-    norm_body = _norm_utterance_body(ev.get("body"))
-    body_hash = sha256_text(norm_body) if norm_body else None
-    if origin_msg_id:
-        msg_hash = sha256_text(f"{owner_id}|canonical_msg|{conv_id}|{origin_msg_id}|{actor}")
-        if (owner_id, msg_hash) in tomb_set:
-            return True
-    else:
-        turn_id = _norm_id_part(ev.get("turn_id"))
+    if conv_id and actor_raw:
+        actor = actor_raw.lower()
+        norm_body = _norm_utterance_body(ev.get("body"))
+        body_hash = sha256_text(norm_body) if norm_body else None
+        if origin_msg_id:
+            hashes.append(sha256_text(f"{owner_id}|canonical_msg|{conv_id}|{origin_msg_id}|{actor}"))
         if turn_id and body_hash:
             kind_raw = (_norm_id_part(ev.get("kind")) or "chat").lower()
             channel = "chat" if kind_raw in CHAT_STREAM_KINDS else kind_raw
-            turn_hash = sha256_text(f"{owner_id}|canonical_turn|{conv_id}|{turn_id}|{actor}|{channel}|{body_hash}")
-            if (owner_id, turn_hash) in tomb_set:
-                return True
-    norm_at = _norm_occurred_at_utc(ev.get("occurred_at"))
-    if norm_at and body_hash:
-        utt_hash = sha256_text(f"{owner_id}|canonical_utterance|{conv_id}|{norm_at}|{actor}|{body_hash}")
-        if (owner_id, utt_hash) in tomb_set:
+            hashes.append(sha256_text(f"{owner_id}|canonical_turn|{conv_id}|{turn_id}|{actor}|{channel}|{body_hash}"))
+        norm_at = _norm_occurred_at_utc(ev.get("occurred_at"))
+        if norm_at and body_hash:
+            hashes.append(sha256_text(f"{owner_id}|canonical_utterance|{conv_id}|{norm_at}|{actor}|{body_hash}"))
+
+    if isinstance(tomb_lookup, set):
+        return any((owner_id, h) in tomb_lookup for h in hashes)
+    for h in hashes:
+        rows = tomb_lookup.get((owner_id, h))
+        if rows and any(
+            tombstone_row_matches_candidate(r, cand_origin_hash, cand_turn_hash)
+            for r in rows
+        ):
             return True
     return False
 
@@ -312,6 +362,7 @@ def build_event_liveness(
     tombstones: list[dict[str, Any]],
 ) -> tuple[set[tuple[str, str]], set[tuple[str, str]], set[tuple[str, str]]]:
     tomb_set = build_tombstone_set(tombstones)
+    tomb_index = build_tombstone_index(tombstones)
     tomb_event_targets: set[tuple[str, str]] = set()
     for row in tombstones:
         if row.get("target_kind") == "event" and isinstance(row.get("owner_id"), str) and isinstance(row.get("target_id"), str):
@@ -320,7 +371,7 @@ def build_event_liveness(
     alive_event_keys: set[tuple[str, str]] = set()
     for ev in data["events.jsonl"]:
         key = (str(ev.get("owner_id", "")), str(ev.get("event_id", "")))
-        if ev.get("deleted_at") is not None or key in tomb_event_targets or is_event_tombstoned(ev, tomb_set):
+        if ev.get("deleted_at") is not None or key in tomb_event_targets or is_event_tombstoned(ev, tomb_index):
             deleted_event_keys.add(key)
         else:
             alive_event_keys.add(key)
@@ -477,6 +528,7 @@ def verify_bundle(archive_dir: Path) -> dict[str, Any]:
                     legacy_work_sensitivity_count += 1
 
     tomb_set, deleted_event_keys, _alive_event_keys = build_event_liveness(data, data["tombstones.jsonl"])
+    tomb_index = build_tombstone_index(data["tombstones.jsonl"])
 
     for art in data["artifacts.jsonl"]:
         aid = art.get("artifact_id", "<unknown>")
@@ -503,7 +555,7 @@ def verify_bundle(archive_dir: Path) -> dict[str, Any]:
 
     for ev in data["events.jsonl"]:
         eid = ev.get("event_id", "<unknown>")
-        deleted = ev.get("deleted_at") is not None or is_event_tombstoned(ev, tomb_set)
+        deleted = ev.get("deleted_at") is not None or is_event_tombstoned(ev, tomb_index)
         if not deleted:
             continue
         for field in (

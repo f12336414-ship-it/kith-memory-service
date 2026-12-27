@@ -1,93 +1,58 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { sha256Hex } from './tokenizer.js';
+import {
+  buildTombstoneLookup,
+  type CandidateIdentityHashes,
+  type CanonicalEventIdentityInput,
+  canonicalStreamChannel,
+  computeCandidateIdentityHashes,
+  computeCanonicalAliasHashes,
+  computeEventTombstoneEntries,
+  computeEventTombstoneHashes,
+  eventKeyHash,
+  type EventTombstoneEntry,
+  isArchivedEventTombstoned,
+  normalizeIdentityPart,
+  normalizeOccurredAtUtc,
+  normalizeUtteranceBody,
+  type TombstoneKeyKind,
+  type TombstoneMatchRow,
+  tombstoneRowMatchesCandidate,
+} from './event-identity-hashes.js';
 import type { EventInput } from './types.js';
 
-export interface CanonicalEventIdentityInput {
-  ownerId: string;
-  sourceId?: string | null;
-  sourceEventId?: string | null;
-  kind?: string | null;
-  actor?: string | null;
-  body?: string | null;
-  occurredAt?: string | null;
-  conversationId?: string | null;
-  turnId?: string | null;
-  originMessageId?: string | null;
-}
+export {
+  buildTombstoneLookup,
+  type CandidateIdentityHashes,
+  type CanonicalEventIdentityInput,
+  canonicalStreamChannel,
+  computeCandidateIdentityHashes,
+  computeCanonicalAliasHashes,
+  computeEventTombstoneEntries,
+  computeEventTombstoneHashes,
+  eventKeyHash,
+  type EventTombstoneEntry,
+  isArchivedEventTombstoned,
+  normalizeIdentityPart,
+  normalizeOccurredAtUtc,
+  normalizeUtteranceBody,
+  type TombstoneKeyKind,
+  type TombstoneMatchRow,
+  tombstoneRowMatchesCandidate,
+};
 
-const CHAT_STREAM_KINDS = new Set([
-  'chat.user',
-  'chat.assistant',
-  'user_message',
-  'assistant_reply',
-  'assistant_note',
-  'message.user',
-  'message.assistant',
-]);
-
-export function normalizeIdentityPart(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-export function normalizeOccurredAtUtc(value: unknown): string | null {
-  const raw = normalizeIdentityPart(value);
-  if (!raw) return null;
-  const ms = Date.parse(raw);
-  return Number.isFinite(ms) ? new Date(ms).toISOString() : raw;
-}
-
-export function normalizeUtteranceBody(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const normalized = value.replace(/\r\n/g, '\n').trim();
-  return normalized.length > 0 ? normalized : null;
-}
-
-export function canonicalStreamChannel(kind: unknown): string {
-  const k = normalizeIdentityPart(kind)?.toLowerCase() ?? 'chat';
-  return CHAT_STREAM_KINDS.has(k) ? 'chat' : k;
-}
-
-export function eventKeyHash(ownerId: string, sourceId: string, sourceEventId: string): string {
-  return sha256Hex(`${ownerId}|${sourceId}|${sourceEventId}`);
-}
-
-export function computeCanonicalAliasHashes(input: CanonicalEventIdentityInput): string[] {
-  const hashes: string[] = [];
-  const convId = normalizeIdentityPart(input.conversationId);
-  const actor = normalizeIdentityPart(input.actor)?.toLowerCase() ?? null;
-  if (!convId || !actor) return hashes;
-
-  const originMsgId = normalizeIdentityPart(input.originMessageId);
-  const normBody = normalizeUtteranceBody(input.body);
-  const bodyHash = normBody ? sha256Hex(normBody) : null;
-
-  if (originMsgId) {
-    hashes.push(sha256Hex(`${input.ownerId}|canonical_msg|${convId}|${originMsgId}|${actor}`));
-  } else {
-    const turnId = normalizeIdentityPart(input.turnId);
-    if (turnId && bodyHash) {
-      const channel = canonicalStreamChannel(input.kind);
-      hashes.push(sha256Hex(`${input.ownerId}|canonical_turn|${convId}|${turnId}|${actor}|${channel}|${bodyHash}`));
-    }
+export function isEventCandidateTombstonedInTx(
+  db: DatabaseSync,
+  ownerId: string,
+  input: CanonicalEventIdentityInput
+): boolean {
+  const entries = computeEventTombstoneEntries(input);
+  const cand = computeCandidateIdentityHashes(input);
+  const stmt = db.prepare('SELECT key_kind, origin_msg_hash, turn_hash FROM tombstones WHERE owner_id = ? AND key_hash = ?');
+  for (const entry of entries) {
+    const row = stmt.get(ownerId, entry.hash) as TombstoneMatchRow | undefined;
+    if (row && tombstoneRowMatchesCandidate(row, cand)) return true;
   }
-  const normAt = normalizeOccurredAtUtc(input.occurredAt);
-  if (normAt && bodyHash) {
-    hashes.push(sha256Hex(`${input.ownerId}|canonical_utterance|${convId}|${normAt}|${actor}|${bodyHash}`));
-  }
-  return [...new Set(hashes)];
-}
-
-export function computeEventTombstoneHashes(input: CanonicalEventIdentityInput): string[] {
-  const out: string[] = [];
-  const srcId = normalizeIdentityPart(input.sourceId);
-  const srcEvId = normalizeIdentityPart(input.sourceEventId);
-  if (srcId && srcEvId) out.push(eventKeyHash(input.ownerId, srcId, srcEvId));
-  for (const alias of computeCanonicalAliasHashes(input)) {
-    if (!out.includes(alias)) out.push(alias);
-  }
-  return out;
+  return false;
 }
 
 export function isEventTombstonedInTx(
@@ -96,7 +61,7 @@ export function isEventTombstonedInTx(
   sourceId: string,
   item: EventInput
 ): boolean {
-  const hashes = computeEventTombstoneHashes({
+  return isEventCandidateTombstonedInTx(db, ownerId, {
     ownerId,
     sourceId,
     sourceEventId: item.sourceEventId,
@@ -108,11 +73,6 @@ export function isEventTombstonedInTx(
     turnId: item.context?.turnId,
     originMessageId: item.context?.originMessageId,
   });
-  const stmt = db.prepare('SELECT 1 FROM tombstones WHERE owner_id = ? AND key_hash = ?');
-  for (const h of hashes) {
-    if (stmt.get(ownerId, h)) return true;
-  }
-  return false;
 }
 
 export interface CanonicalDuplicateMatch {
@@ -150,19 +110,12 @@ export function findCanonicalDuplicateInTx(
     if (normalizeIdentityPart(r.actor)?.toLowerCase() !== actor) continue;
     if (normalizeUtteranceBody(r.body) !== normBody) continue;
     const existingOriginMsgId = normalizeIdentityPart(r.origin_message_id);
-    if (originMsgId && existingOriginMsgId) {
-      if (originMsgId === existingOriginMsgId) {
-        return {
-          event_id: String(r.event_id),
-          seq: Number(r.seq),
-          work_id: typeof r.work_id === 'string' ? r.work_id : null,
-          sensitivity: String(r.sensitivity),
-        };
-      }
-      continue;
-    }
-    const turnMatch = Boolean(turnId && normalizeIdentityPart(r.turn_id) === turnId && canonicalStreamChannel(r.kind) === channel);
-    if (turnMatch) {
+    const existingTurnId = normalizeIdentityPart(r.turn_id);
+    if (originMsgId && existingOriginMsgId && originMsgId !== existingOriginMsgId) continue;
+    if (turnId && existingTurnId && turnId !== existingTurnId) continue;
+    const msgMatch = Boolean(originMsgId && existingOriginMsgId && originMsgId === existingOriginMsgId);
+    const turnMatch = Boolean(turnId && existingTurnId === turnId && canonicalStreamChannel(r.kind) === channel);
+    if (msgMatch || turnMatch) {
       return {
         event_id: String(r.event_id),
         seq: Number(r.seq),
@@ -180,8 +133,7 @@ export function findCanonicalSiblingEventIdsInTx(
   eventId: string
 ): string[] {
   const row = db.prepare(
-    `SELECT e.event_id, e.kind, e.actor, e.body, e.occurred_at,
-            c.conversation_id, c.turn_id, c.origin_message_id
+    `SELECT e.event_id, e.kind, e.actor, e.body, e.occurred_at, c.conversation_id, c.turn_id, c.origin_message_id
      FROM events e LEFT JOIN event_context c ON c.event_id = e.event_id
      WHERE e.owner_id = ? AND e.event_id = ?`
   ).get(ownerId, eventId) as Record<string, unknown> | undefined;
@@ -189,17 +141,13 @@ export function findCanonicalSiblingEventIdsInTx(
   const convId = normalizeIdentityPart(row.conversation_id);
   if (!convId) return [];
   const targetOriginMsgId = normalizeIdentityPart(row.origin_message_id);
-  const targetAliases = new Set(computeCanonicalAliasHashes({
-    ownerId,
-    kind: row.kind as string | null,
-    actor: row.actor as string | null,
-    body: row.body as string | null,
-    occurredAt: row.occurred_at as string | null,
-    conversationId: convId,
-    turnId: row.turn_id as string | null,
-    originMessageId: targetOriginMsgId,
-  }));
-  if (targetAliases.size === 0) return [];
+  const targetTurnId = normalizeIdentityPart(row.turn_id);
+  const targetEntries = computeEventTombstoneEntries({
+    ownerId, kind: row.kind as string | null, actor: row.actor as string | null, body: row.body as string | null,
+    occurredAt: row.occurred_at as string | null, conversationId: convId, turnId: targetTurnId, originMessageId: targetOriginMsgId,
+  }).filter((e) => e.keyKind !== 'primary');
+  if (targetEntries.length === 0) return [];
+  const targetByHash = new Map(targetEntries.map((e) => [e.hash, e]));
   const candidates = db.prepare(
     `SELECT e.event_id, e.kind, e.actor, e.body, e.occurred_at, c.conversation_id, c.turn_id, c.origin_message_id
      FROM event_context c JOIN events e ON e.event_id = c.event_id
@@ -208,39 +156,21 @@ export function findCanonicalSiblingEventIdsInTx(
   const out: string[] = [];
   for (const cand of candidates) {
     const candOriginMsgId = normalizeIdentityPart(cand.origin_message_id);
+    const candTurnId = normalizeIdentityPart(cand.turn_id);
     if (targetOriginMsgId && candOriginMsgId && targetOriginMsgId !== candOriginMsgId) continue;
-    const aliases = computeCanonicalAliasHashes({
-      ownerId,
-      kind: cand.kind as string | null,
-      actor: cand.actor as string | null,
-      body: cand.body as string | null,
-      occurredAt: cand.occurred_at as string | null,
-      conversationId: convId,
-      turnId: cand.turn_id as string | null,
-      originMessageId: candOriginMsgId,
+    if (targetTurnId && candTurnId && targetTurnId !== candTurnId) continue;
+    const candEntries = computeEventTombstoneEntries({
+      ownerId, kind: cand.kind as string | null, actor: cand.actor as string | null, body: cand.body as string | null,
+      occurredAt: cand.occurred_at as string | null, conversationId: convId, turnId: candTurnId, originMessageId: candOriginMsgId,
+    }).filter((e) => e.keyKind !== 'primary');
+    const matched = candEntries.some((ce) => {
+      const te = targetByHash.get(ce.hash);
+      return Boolean(te && tombstoneRowMatchesCandidate(
+        { key_kind: te.keyKind, origin_msg_hash: te.originMsgHash, turn_hash: te.turnHash },
+        { originMsgHash: ce.originMsgHash, turnHash: ce.turnHash }
+      ));
     });
-    if (aliases.some((h) => targetAliases.has(h))) out.push(String(cand.event_id));
+    if (matched) out.push(String(cand.event_id));
   }
   return out;
-}
-
-export function isArchivedEventTombstoned(
-  ev: Record<string, unknown>,
-  tombSet: ReadonlySet<string>
-): boolean {
-  const ownerId = normalizeIdentityPart(ev.owner_id);
-  if (!ownerId) return false;
-  const hashes = computeEventTombstoneHashes({
-    ownerId,
-    sourceId: ev.source_id as string | null,
-    sourceEventId: ev.source_event_id as string | null,
-    kind: ev.kind as string | null,
-    actor: ev.actor as string | null,
-    body: ev.body as string | null,
-    occurredAt: ev.occurred_at as string | null,
-    conversationId: ev.conversation_id as string | null,
-    turnId: ev.turn_id as string | null,
-    originMessageId: ev.origin_message_id as string | null,
-  });
-  return hashes.some((h) => tombSet.has(`${ownerId}|${h}`));
 }

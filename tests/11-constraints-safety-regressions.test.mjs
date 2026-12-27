@@ -57,7 +57,7 @@ test('Global active constraint is never truncated past 100 other workstream cons
   try {
     store.appendEvents(owner, 'probe', [{
       sourceEventId: 'global-ban', kind: 'chat.user', actor: 'user', body: '禁止发布。',
-      occurredAt: '2026-01-01T00:00:00.000Z', context: { originScope: 'main' },
+      occurredAt: '2026-01-01T00:00:00.000Z', context: { originScope: 'main' }, sensitivity: 'public',
     }]);
     for (let i = 1; i <= 120; i++) {
       const wid = `dept-${i}`;

@@ -268,7 +268,7 @@ test('P1 #5 & #6: Chinese multi-scope exclusion spaces and global ban preserved 
     assert.deepEqual(t2.excludedScopes.sort(), ['ws:csdn-ops', 'ws:x-ops']);
 
     store.appendEvents(owner, 'kith', [
-      { sourceEventId: 'ex:1', kind: 'chat.user', actor: 'user', body: '除了 CSDN 和掘金以外，其他所有平台禁止自动发布', occurredAt: '2026-12-01T00:00:00Z', context: { workId: 'main' } },
+      { sourceEventId: 'ex:1', kind: 'chat.user', actor: 'user', body: '除了 CSDN 和掘金以外，其他所有平台禁止自动发布', occurredAt: '2026-12-01T00:00:00Z', context: { workId: 'main' }, sensitivity: 'public' },
     ]);
     assert.equal(listApplicableActiveConstraints(store, owner, { ownerId: owner, role: 'work-scoped-reader', workId: 'ws:juejin-ops' }).length, 0);
     assert.equal(listApplicableActiveConstraints(store, owner, { ownerId: owner, role: 'work-scoped-reader', workId: 'ws:x-ops' }).length, 1);

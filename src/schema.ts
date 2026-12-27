@@ -173,6 +173,9 @@ CREATE TABLE IF NOT EXISTS tombstones (
   target_id TEXT NOT NULL,
   operation_id TEXT,
   recorded_at TEXT NOT NULL,
+  key_kind TEXT,
+  origin_msg_hash TEXT,
+  turn_hash TEXT,
   PRIMARY KEY (owner_id, key_hash)
 );
 

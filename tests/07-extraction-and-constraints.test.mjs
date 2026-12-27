@@ -163,10 +163,10 @@ test('Constraint scope recognition handles single-char X, multi-scope, exclusion
     const globOverride = resolveDirectiveTargets(store.db, owner, 'work_csdn_ops', '以后所有平台不要自动发布');
     assert.deepEqual(globOverride.targets, ['global']);
 
-    // Materialize exclusion ban and verify applicability
+    // Materialize exclusion ban and verify applicability (public global policies propagate to workers)
     store.appendEvents(owner, 'kith', [
-      { sourceEventId: 's:excl', kind: 'chat.user', actor: 'user', body: '除了 CSDN，其他平台不要自动发布', occurredAt: '2026-12-01T00:00:00Z', context: { workId: 'main' } },
-      { sourceEventId: 's:banx', kind: 'chat.user', actor: 'user', body: '严禁在 X 发帖', occurredAt: '2026-12-01T00:01:00Z', context: { workId: 'main' } },
+      { sourceEventId: 's:excl', kind: 'chat.user', actor: 'user', body: '除了 CSDN，其他平台不要自动发布', occurredAt: '2026-12-01T00:00:00Z', context: { workId: 'main' }, sensitivity: 'public' },
+      { sourceEventId: 's:banx', kind: 'chat.user', actor: 'user', body: '严禁在 X 发帖', occurredAt: '2026-12-01T00:01:00Z', context: { workId: 'main' }, sensitivity: 'public' },
     ]);
     const csdnCsts = listApplicableActiveConstraints(store, owner, { ownerId: owner, role: 'work-scoped-reader', workId: 'work_csdn_ops' });
     assert.equal(csdnCsts.length, 0, 'CSDN is excluded from the global ban and unaffected by X ban');
@@ -198,7 +198,7 @@ test('HTTP /v1/constraints/active, /v1/admin/extract, and archive roundtrip pres
       body: JSON.stringify({
         sourceId: 'kith',
         events: [
-          { sourceEventId: 'h:1', kind: 'chat.user', actor: 'user', body: '除了 CSDN，其他平台不要自动发布', occurredAt: '2026-12-01T00:00:00Z', context: { workId: 'main' } },
+          { sourceEventId: 'h:1', kind: 'chat.user', actor: 'user', body: '除了 CSDN，其他平台不要自动发布', occurredAt: '2026-12-01T00:00:00Z', context: { workId: 'main' }, sensitivity: 'public' },
         ],
       }),
     });

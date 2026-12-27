@@ -267,4 +267,18 @@ export function applySchemaMigrations(db: DatabaseSync): void {
   db.exec('CREATE INDEX IF NOT EXISTS idx_event_context_canonical_msg ON event_context(owner_id, conversation_id, origin_message_id);');
   migrateSensitivityV2(db);
   migrateDelegationV3(db);
+  migrateTombstoneIdentityV4(db);
+}
+
+function migrateTombstoneIdentityV4(db: DatabaseSync): void {
+  const tombCols = tableColumns(db, 'tombstones');
+  if (tombCols.length > 0) {
+    ensureColumn(db, 'tombstones', tombCols, 'key_kind', 'TEXT');
+    ensureColumn(db, 'tombstones', tombCols, 'origin_msg_hash', 'TEXT');
+    ensureColumn(db, 'tombstones', tombCols, 'turn_hash', 'TEXT');
+  }
+  const versionRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
+  if (Number(versionRow?.user_version ?? 0) < 4) {
+    db.exec('PRAGMA user_version = 4;');
+  }
 }

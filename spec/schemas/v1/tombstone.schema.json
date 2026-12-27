@@ -35,6 +35,18 @@
       "type": "string",
       "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$"
     },
+    "key_kind": {
+      "type": ["string", "null"],
+      "enum": ["primary", "canonical_msg", "canonical_turn_body", "canonical_utterance", null]
+    },
+    "origin_msg_hash": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "turn_hash": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$"
+    },
     "extensions_json": {
       "type": ["string", "null"]
     },

@@ -209,7 +209,8 @@ test('Persistent action constraints: Main ban propagates to workstream without l
     });
     const [banEv] = store.appendEvents(owner, 'kith', [{
       sourceEventId: 'm:ban', kind: 'chat.user', actor: 'user',
-      body: '私人备注PRIVATE_XYZ，以后 CSDN 不要自动发布', occurredAt: '2026-12-02T00:00:00.000Z', context: { workId: 'main' },
+      body: '私人备注PRIVATE_XYZ，以后 CSDN 不要自动发布', occurredAt: '2026-12-02T00:00:00.000Z',
+      context: { workId: 'main' }, sensitivity: 'public',
     }]);
     // Regression: a memory derived asynchronously AFTER the ban from the older allowEv
     // has a higher write seq than banEv, and must STILL be suppressed by source event seq.

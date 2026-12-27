@@ -1,7 +1,7 @@
 import type http from 'node:http';
 import {
-  computeEventTombstoneHashes,
   findCanonicalDuplicateInTx,
+  isEventCandidateTombstonedInTx,
   normalizeIdentityPart,
 } from './event-identity.js';
 import { readJsonBody, sendJson } from './server-routes.js';
@@ -71,7 +71,7 @@ function parseCheckRequest(body: Record<string, unknown>, auth: AuthContext): {
 
   const rawIds = (body.sourceEventIds ?? []) as unknown[];
   const rawItems = (body.items ?? []) as unknown[];
-  if (rawIds.length + rawItems.length > MAX_CHECK_ITEMS) {
+  if (rawIds.length > MAX_CHECK_ITEMS || rawItems.length > MAX_CHECK_ITEMS) {
     throw new MemoryError('INVALID_PARAM', `Maximum ${MAX_CHECK_ITEMS} items per /v1/sync/check-events request`, 400);
   }
 
@@ -106,6 +106,9 @@ function parseCheckRequest(body: Record<string, unknown>, auth: AuthContext): {
       originMessageId: optStr(r, 'originMessageId') ?? (ctxObj ? optStr(ctxObj, 'originMessageId') : undefined),
     });
   }
+  if (byId.size > MAX_CHECK_ITEMS) {
+    throw new MemoryError('INVALID_PARAM', `Maximum ${MAX_CHECK_ITEMS} items per /v1/sync/check-events request`, 400);
+  }
   return { ownerId, sourceId, entries: [...byId.values()] };
 }
 
@@ -128,7 +131,6 @@ export async function handleSyncCheckEventsRoute(
   const body = await readJsonBody(req);
   const { ownerId, sourceId, entries } = parseCheckRequest(body, auth);
 
-  const tombStmt = store.db.prepare('SELECT 1 FROM tombstones WHERE owner_id = ? AND key_hash = ?');
   const evStmt = store.db.prepare(
     'SELECT event_id, deleted_at FROM events WHERE owner_id = ? AND source_id = ? AND source_event_id = ?'
   );
@@ -138,7 +140,7 @@ export async function handleSyncCheckEventsRoute(
   const missing: string[] = [];
 
   for (const entry of entries) {
-    const hashes = computeEventTombstoneHashes({
+    if (isEventCandidateTombstonedInTx(store.db, ownerId, {
       ownerId,
       sourceId,
       sourceEventId: entry.sourceEventId,
@@ -149,8 +151,7 @@ export async function handleSyncCheckEventsRoute(
       conversationId: entry.conversationId,
       turnId: entry.turnId,
       originMessageId: entry.originMessageId,
-    });
-    if (hashes.some((h) => Boolean(tombStmt.get(ownerId, h)))) {
+    })) {
       tombstoned.push(entry.sourceEventId);
       continue;
     }

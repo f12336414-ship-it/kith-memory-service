@@ -1,15 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  extractConstraintSummary, resolveDirectiveTargets, resolveTargetScopesForDirective,
+} from './constraint-scopes.js';
+import {
   classifyActionCategory, classifyEnforcement, extractTopicTokens, hasTopicOverlap,
-  isDirectiveEvent, isGlobalScopeStatement, isPermissiveStatement, isRestrictiveDirective,
-  PLATFORM_ALIASES, resolveDirectivePolarity, scopesCompatible, splitExclusionClause, textMentionsAlias,
+  isDirectiveEvent, isPermissiveStatement, resolveDirectivePolarity, scopesCompatible,
 } from './directives.js';
 import { canEventMaterializeConstraint } from './provenance-policy.js';
-import { effectiveAllowedSensitivities, normalizeSensitivity } from './sensitivity.js';
+import {
+  canRoleReadAccess, effectiveAllowedSensitivities, isPrivilegedSensitivityRole,
+  normalizeCompartment, normalizeSensitivity, type Sensitivity,
+} from './sensitivity.js';
 import type {
-  AuthContext, ConstraintActionCategory, ConstraintEnforcement, ConstraintRecord, EntityKind, IngestMode,
+  AuthContext, ConstraintActionCategory, ConstraintEnforcement, ConstraintRecord,
+  EntityKind, IngestMode, RecallItem,
 } from './types.js';
+
+export { extractConstraintSummary, resolveDirectiveTargets, resolveTargetScopesForDirective };
 
 interface MemoryCoreStore {
   readonly db: DatabaseSync;
@@ -17,7 +25,6 @@ interface MemoryCoreStore {
   recordChange(ownerId: string, seq: number, targetKind: EntityKind, targetId: string, operation: string, revision: number | null, tombstoneKeyHash: string | null, nowIso: string): void;
 }
 
-const GENERIC_SCOPE_TOKENS = new Set(['work', 'ws', 'ops', 'default', 'main', 'global', 'project', 'task', '内容', '运营', '热点', '雷达', '管理', '助手']);
 const ENFORCEMENT_RANK: Readonly<Record<ConstraintEnforcement, number>> = { allow: 1, require_approval: 2, forbid: 3 };
 
 function enforcementRank(raw: unknown, polarity?: unknown): number {
@@ -67,107 +74,6 @@ function mapConstraintRow(r: Record<string, unknown>): ConstraintRecord {
   };
 }
 
-export function extractConstraintSummary(body: string, polarity: 'forbid' | 'allow'): string {
-  const { excludedText } = splitExclusionClause(body);
-  const clauses = body.split(/[，,。；;！!\r\n]+/).map((c) => c.trim()).filter(Boolean);
-  const matcher = polarity === 'forbid' ? isRestrictiveDirective : isPermissiveStatement;
-  const matched = clauses.filter((c) => matcher(c));
-  let text = (matched.length > 0 ? matched.join('；') : body.trim()).replace(/\s+/g, ' ');
-  if (excludedText && !text.includes(excludedText)) text = `除了 ${excludedText}，${text}`;
-  return text.slice(0, 160);
-}
-
-function scopeTokensFor(workId: string, alias?: string | null, title?: string | null): string[] {
-  const raw = [workId, alias ?? '', title ?? ''].join(' ').toLowerCase();
-  const parts = raw.split(/[:_\-\s/]+/).map((p) => p.trim());
-  const out = new Set<string>();
-  for (const p of parts) {
-    if (!p || GENERIC_SCOPE_TOKENS.has(p)) continue;
-    if (p.length >= 2 || p === 'x') out.add(p);
-  }
-  return [...out];
-}
-
-function loadCandidateWorks(db: DatabaseSync, ownerId: string): Map<string, { alias?: string | null; title?: string | null }> {
-  const candidates = new Map<string, { alias?: string | null; title?: string | null }>();
-  const addWork = (wid: unknown, alias?: unknown, title?: unknown) => {
-    const id = typeof wid === 'string' ? wid.trim() : '';
-    if (!id || id === 'main' || id === 'global') return;
-    if (!candidates.has(id)) {
-      candidates.set(id, { alias: typeof alias === 'string' ? alias : null, title: typeof title === 'string' ? title : null });
-    }
-  };
-  for (const r of db.prepare('SELECT work_id, alias, title FROM works WHERE owner_id = ?').all(ownerId) as Array<Record<string, unknown>>) {
-    addWork(r.work_id, r.alias, r.title);
-  }
-  for (const r of db.prepare('SELECT DISTINCT work_id, origin_scope FROM event_context WHERE owner_id = ?').all(ownerId) as Array<Record<string, unknown>>) {
-    addWork(r.work_id, r.origin_scope, null);
-  }
-  for (const r of db.prepare('SELECT DISTINCT applies_to FROM memories WHERE owner_id = ?').all(ownerId) as Array<Record<string, unknown>>) {
-    addWork(r.applies_to, null, null);
-  }
-  return candidates;
-}
-
-function matchScopesInText(
-  fragment: string,
-  candidates: Map<string, { alias?: string | null; title?: string | null }>
-): string[] {
-  const matched = new Set<string>();
-  const matchedPlatforms = new Set<string>();
-  for (const [wid, meta] of candidates) {
-    const tokens = scopeTokensFor(wid, meta.alias, meta.title);
-    const hitDirect = tokens.some((tok) => textMentionsAlias(fragment, tok));
-    const hitPlatform = Object.entries(PLATFORM_ALIASES).some(([plat, aliases]) => {
-      if (!tokens.includes(plat)) return false;
-      const mentioned = aliases.some((a) => textMentionsAlias(fragment, a));
-      if (mentioned) matchedPlatforms.add(plat);
-      return mentioned;
-    });
-    if (hitDirect || hitPlatform) matched.add(wid);
-  }
-  for (const [plat, aliases] of Object.entries(PLATFORM_ALIASES)) {
-    if (matchedPlatforms.has(plat) || plat === 'email') continue;
-    if (aliases.some((a) => textMentionsAlias(fragment, a))) matched.add(`ws:${plat}-ops`);
-  }
-  return [...matched];
-}
-
-export function resolveDirectiveTargets(
-  db: DatabaseSync,
-  ownerId: string,
-  originWorkId: string | undefined | null,
-  body: string
-): { targets: string[]; excludedScopes: string[] } {
-  const origin = originWorkId?.trim();
-  const candidates = loadCandidateWorks(db, ownerId);
-  const { excludedText, mainText } = splitExclusionClause(body);
-  const excludedScopes = excludedText ? matchScopesInText(excludedText, candidates) : [];
-  const excludedSet = new Set(excludedScopes);
-
-  const explicitInMain = matchScopesInText(mainText, candidates).filter((s) => !excludedSet.has(s));
-  if (excludedScopes.length > 0) {
-    return {
-      targets: explicitInMain.length > 0 && !isGlobalScopeStatement(mainText) && !/其他|其余/.test(mainText)
-        ? explicitInMain : ['global'],
-      excludedScopes,
-    };
-  }
-  if (isGlobalScopeStatement(mainText)) return { targets: ['global'], excludedScopes: [] };
-  if (explicitInMain.length > 0) return { targets: explicitInMain, excludedScopes: [] };
-  if (origin && origin !== 'main' && origin !== 'global') return { targets: [origin], excludedScopes: [] };
-  return { targets: ['global'], excludedScopes: [] };
-}
-
-export function resolveTargetScopesForDirective(
-  db: DatabaseSync,
-  ownerId: string,
-  originWorkId: string | undefined | null,
-  body: string
-): string[] {
-  return resolveDirectiveTargets(db, ownerId, originWorkId, body).targets;
-}
-
 export interface MaterializeConstraintOpts {
   actor?: string; ingestMode?: IngestMode; captureRole?: string; taskId?: string; trustedSyncWriter?: boolean;
 }
@@ -199,10 +105,11 @@ export function materializeConstraintsInTx(
       constraint_id: string; summary: string; action_category: string;
       version: number; occurred_at: string; enforcement: string; polarity: string;
     }>;
-    const overlapping = existing.filter((row) =>
-      (actionCategory !== 'general' && row.action_category === actionCategory)
-      || hasTopicOverlap(extractTopicTokens(row.summary), tokens)
-    );
+    const overlapping = existing.filter((row) => {
+      if (actionCategory !== 'general' && row.action_category !== 'general' && row.action_category !== actionCategory) return false;
+      return (actionCategory !== 'general' && row.action_category === actionCategory)
+        || hasTopicOverlap(extractTopicTokens(row.summary), tokens);
+    });
     const blockedByNewerOrStricter = overlapping.some((prev) => {
       const cmp = compareOccurredAt(occurredAt, prev.occurred_at);
       if (cmp < 0) return true;
@@ -233,11 +140,26 @@ export function materializeConstraintsInTx(
     ).all(ownerId, excluded) as Array<{ constraint_id: string; summary: string; action_category: string; occurred_at: string }>;
     for (const prev of prevRows) {
       if (compareOccurredAt(occurredAt, prev.occurred_at) <= 0) continue;
+      if (actionCategory !== 'general' && prev.action_category !== 'general' && prev.action_category !== actionCategory) continue;
       if ((actionCategory !== 'general' && prev.action_category === actionCategory) || hasTopicOverlap(extractTopicTokens(prev.summary), tokens)) {
         store.db.prepare(`UPDATE constraints SET status = 'superseded' WHERE owner_id = ? AND constraint_id = ?`).run(ownerId, prev.constraint_id);
       }
     }
   }
+}
+
+function canReadConstraintOrigin(auth: AuthContext, originComp: string | null, srcSens: Sensitivity): boolean {
+  const scopes = auth.grant?.allowedScopes;
+  if (scopes && !scopes.includes('*')) {
+    if (!effectiveAllowedSensitivities(auth.role, auth.allowedSensitivities).includes(srcSens)) return false;
+    if (originComp === null) {
+      if (isPrivilegedSensitivityRole(auth.role) && (scopes.includes('global') || scopes.includes('main'))) return true;
+      return srcSens === 'public';
+    }
+    return scopes.includes(originComp);
+  }
+  const effRole = auth.role === 'sync-writer' ? 'admin' : auth.role;
+  return canRoleReadAccess(effRole, auth.workId, auth.allowedSensitivities, auth.restrictedNoPrivate, originComp ?? 'global', srcSens);
 }
 
 export function listApplicableActiveConstraints(
@@ -248,26 +170,34 @@ export function listApplicableActiveConstraints(
   opts?: { limit?: number }
 ): ConstraintRecord[] {
   if (auth.restrictedNoPrivate) return [];
+  const grantScopes = auth.grant && !auth.grant.allowedScopes.includes('*') ? auth.grant.allowedScopes : null;
   const callerWork = auth.role === 'work-scoped-reader' ? auth.workId : workHint;
-  const isScoped = auth.role === 'work-scoped-reader' || Boolean(workHint);
+  const isScoped = !grantScopes && (auth.role === 'work-scoped-reader' || Boolean(workHint));
   const scopeClause = isScoped
     ? (callerWork && callerWork !== 'global' ? `AND c.applies_to IN ('global', ?)` : `AND c.applies_to = 'global'`)
     : '';
   const params = isScoped && callerWork && callerWork !== 'global' ? [ownerId, callerWork] : [ownerId];
   const rows = store.db.prepare(
-    `SELECT c.*, e.sensitivity AS source_sensitivity FROM constraints c
+    `SELECT c.*, e.sensitivity AS source_sensitivity, ec.work_id AS event_work_id FROM constraints c
      LEFT JOIN events e ON e.owner_id = c.owner_id AND e.event_id = c.source_event_id
-     WHERE c.owner_id = ? AND c.status = 'active' ${scopeClause} ORDER BY c.occurred_at DESC, c.seq DESC`
+     LEFT JOIN event_context ec ON ec.owner_id = c.owner_id AND ec.event_id = c.source_event_id
+     WHERE c.owner_id = ? AND c.status = 'active' AND (e.event_id IS NULL OR e.deleted_at IS NULL) ${scopeClause}
+     ORDER BY c.occurred_at DESC, c.seq DESC`
   ).all(...params) as Array<Record<string, unknown>>;
-  const effSens = effectiveAllowedSensitivities(auth.role, auth.allowedSensitivities);
-  const allowedRows = rows.filter((r) => effSens.includes(normalizeSensitivity(r.source_sensitivity)));
+  const allowedRows = rows.filter((r) => {
+    const originComp = normalizeCompartment(typeof r.origin_work_id === 'string' ? r.origin_work_id : null)
+      ?? normalizeCompartment(typeof r.event_work_id === 'string' ? r.event_work_id : null);
+    return canReadConstraintOrigin(auth, originComp, normalizeSensitivity(r.source_sensitivity));
+  });
+  const effWork = callerWork ?? workHint;
   const filtered = allowedRows.map(mapConstraintRow).filter((c) => {
-    if (c.appliesTo === 'global' && callerWork && c.excludedScopes.includes(callerWork)) return false;
-    if (auth.role === 'work-scoped-reader') {
-      return c.appliesTo === 'global' || Boolean(auth.workId && c.appliesTo === auth.workId);
+    if (c.appliesTo === 'global' && effWork && c.excludedScopes.includes(effWork)) return false;
+    if (grantScopes) {
+      if (c.appliesTo !== 'global' && !grantScopes.includes(c.appliesTo)) return false;
+      return !workHint || c.appliesTo === 'global' || c.appliesTo === workHint;
     }
-    if (workHint) return c.appliesTo === 'global' || c.appliesTo === workHint;
-    return true;
+    if (auth.role === 'work-scoped-reader') return c.appliesTo === 'global' || Boolean(auth.workId && c.appliesTo === auth.workId);
+    return !workHint || c.appliesTo === 'global' || c.appliesTo === workHint;
   });
   const limit = opts?.limit;
   return limit !== undefined && limit > 0 && filtered.length > limit ? filtered.slice(0, limit) : filtered;
@@ -286,6 +216,40 @@ export function constraintConflictsWithStatement(
   if (!isPermissiveStatement(text)) return false;
   if (constraint.actionCategory !== 'general' && classifyActionCategory(text) === constraint.actionCategory) return true;
   return hasTopicOverlap(extractTopicTokens(constraint.summary), extractTopicTokens(text));
+}
+
+export function matchForbidConstraints(
+  forbidConstraints: readonly ConstraintRecord[],
+  scope: string | undefined | null,
+  seq: number,
+  text: string,
+  triggeredIds?: Set<string>
+): boolean {
+  let hit = false;
+  for (const c of forbidConstraints) {
+    if (constraintConflictsWithStatement(c, scope, seq, text)) {
+      triggeredIds?.add(c.constraintId);
+      hit = true;
+    }
+  }
+  return hit;
+}
+
+export function constraintRelevantToRecall(
+  c: ConstraintRecord,
+  query: string,
+  triggeredConstraintIds: ReadonlySet<string>,
+  recalledItems: readonly RecallItem[]
+): boolean {
+  if (triggeredConstraintIds.has(c.constraintId)) return true;
+  if (c.actionCategory !== 'general' && classifyActionCategory(query) === c.actionCategory) return true;
+  const cTokens = extractTopicTokens(c.summary);
+  if (cTokens.size > 0 && hasTopicOverlap(cTokens, extractTopicTokens(query))) return true;
+  for (const item of recalledItems) {
+    if (c.actionCategory !== 'general' && classifyActionCategory(item.text) === c.actionCategory) return true;
+    if (cTokens.size > 0 && hasTopicOverlap(cTokens, extractTopicTokens(item.text))) return true;
+  }
+  return false;
 }
 
 export function withdrawConstraintsForEvents(store: MemoryCoreStore, ownerId: string, eventIds: readonly string[]): void {
