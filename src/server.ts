@@ -65,7 +65,21 @@ export function createMemoryHttpServer(opts: MemoryServerOptions): http.Server {
       const raw = header.slice('Bearer '.length).trim();
       if (raw.startsWith(GRANT_TOKEN_PREFIX)) {
         const res = delegation.resolveGrant(raw);
-        return res.ok ? { ok: true, auth: res.auth } : { ok: false, error: res.error, code: res.code };
+        if (res.ok) return { ok: true, auth: res.auth };
+        // Legacy kms_ static tokens could rarely collide with kms_g_; only fall through on GRANT_UNKNOWN.
+        if (res.code !== 'GRANT_UNKNOWN') {
+          return { ok: false, error: res.error, code: res.code };
+        }
+        if (authStore) {
+          const resolved = authStore.resolveBearer(header);
+          if (resolved) return { ok: true, auth: resolved };
+        }
+        if (tokens) {
+          for (const [token, ctx] of tokens.entries()) {
+            if (tokenMatch(header, token)) return { ok: true, auth: ctx };
+          }
+        }
+        return { ok: false, error: res.error, code: res.code };
       }
     }
     if (authStore) {

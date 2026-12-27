@@ -11,8 +11,21 @@ import { eventToItem, isPlaybookKind } from './query-helpers.js';
 import { EVENT_CONTEXT_COLS } from './row-mappers.js';
 import { normalizeCompartment } from './sensitivity.js';
 import { mapEventRow, mapMemoryRow, type MemoryCoreStore } from './store.js';
-import { matchesExactQueryTerms } from './tokenizer.js';
+import {
+  buildFtsMatchQuery,
+  buildFtsOrQuery,
+  buildFtsRelaxedOrQuery,
+  extractRelaxedQueryTokens,
+  isNaturalLanguageQuery,
+  matchesExactQueryTerms,
+  matchesRelaxedQueryTokens,
+} from './tokenizer.js';
 import type { AuthContext, EventRecord, MemoryRecord, RecallItem, RecallRequest } from './types.js';
+
+export interface RelaxedMatchOpts {
+  tokens: readonly string[];
+  minHits: number;
+}
 
 const MAX_FTS_BATCHES = 10;
 const MAX_FTS_SCAN_ROWS = 2000;
@@ -53,7 +66,8 @@ export function searchAuthorizedFtsMemories(
   matchExpr: string,
   req: RecallRequest,
   auth: AuthContext,
-  targetCount: number
+  targetCount: number,
+  relaxed?: RelaxedMatchOpts
 ): MemoryRecord[] {
   if (!matchExpr || auth.restrictedNoPrivate || targetCount <= 0) return [];
   const limit = Math.max(1, Math.min(20, Math.trunc(req.limit ?? 5)));
@@ -96,7 +110,8 @@ export function searchAuthorizedFtsMemories(
       for (const row of rows) {
         const m = mapMemoryRow(row);
         if (!matchesMemoryTemporal(m, req) || !canReadMemoryRecord(auth, m) || !sameCompartmentOrGlobal(workHint, m.appliesTo)) continue;
-        if (!matchesExactQueryTerms(`${m.subject} ${m.value}`, req.query)) continue;
+        const memText = `${m.subject} ${m.value}`;
+        if (relaxed ? !matchesRelaxedQueryTokens(memText, relaxed.tokens, relaxed.minHits) : !matchesExactQueryTerms(memText, req.query)) continue;
         if (dedupByKnownAt) {
           const prev = bestById.get(m.memoryId);
           if (!prev || isNewerMemoryRevision(m, prev)) bestById.set(m.memoryId, m);
@@ -120,7 +135,8 @@ export function searchAuthorizedFtsEvents(
   req: RecallRequest,
   auth: AuthContext,
   allowPlaybooks: boolean,
-  targetCount: number
+  targetCount: number,
+  relaxed?: RelaxedMatchOpts
 ): EventRecord[] {
   if (!matchExpr || auth.restrictedNoPrivate || targetCount <= 0) return [];
   const limit = Math.max(1, Math.min(20, Math.trunc(req.limit ?? 5)));
@@ -168,7 +184,7 @@ export function searchAuthorizedFtsEvents(
         if ((req.asOf && ev.occurredAt > req.asOf) || (req.knownAt && ev.recordedAt > req.knownAt)) continue;
         if (!canReadEventRecord(auth, ev)) continue;
         if (workHint && normalizeCompartment(ev.context?.workId) !== hintComp && !auth.grantedEventIds?.includes(ev.eventId)) continue;
-        if (!matchesExactQueryTerms(ev.body, req.query)) continue;
+        if (relaxed ? !matchesRelaxedQueryTokens(ev.body, relaxed.tokens, relaxed.minHits) : !matchesExactQueryTerms(ev.body, req.query)) continue;
         collected.push(ev);
         if (collected.length >= targetCount) return collected;
       }
@@ -222,4 +238,28 @@ export function collectUnextractedTailFromStore(
     if (++chatAdded >= 4) break;
   }
   return { recentUnextractedEvents, activeDirectives };
+}
+
+export function searchFtsWithFallback(
+  store: MemoryCoreStore,
+  ownerId: string,
+  req: RecallRequest,
+  auth: AuthContext,
+  allowPlaybooks: boolean,
+  targetCount: number
+): { memories: MemoryRecord[]; events: EventRecord[] } {
+  const strictExpr = buildFtsMatchQuery(req.query) || buildFtsOrQuery(req.query);
+  if (!strictExpr) return { memories: [], events: [] };
+  let memories = searchAuthorizedFtsMemories(store, ownerId, strictExpr, req, auth, targetCount);
+  let events = searchAuthorizedFtsEvents(store, ownerId, strictExpr, req, auth, allowPlaybooks, targetCount);
+  if (memories.length === 0 && events.length === 0 && isNaturalLanguageQuery(req.query)) {
+    const tokens = extractRelaxedQueryTokens(req.query);
+    const relaxedExpr = buildFtsRelaxedOrQuery(tokens);
+    if (relaxedExpr) {
+      const relaxed: RelaxedMatchOpts = { tokens, minHits: tokens.length >= 2 ? 2 : 1 };
+      memories = searchAuthorizedFtsMemories(store, ownerId, relaxedExpr, req, auth, targetCount, relaxed);
+      events = searchAuthorizedFtsEvents(store, ownerId, relaxedExpr, req, auth, allowPlaybooks, targetCount, relaxed);
+    }
+  }
+  return { memories, events };
 }

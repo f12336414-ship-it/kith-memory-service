@@ -1,6 +1,6 @@
 import { constraintRelevantToRecall, listApplicableActiveConstraints, matchForbidConstraints } from './constraints.js';
 import { directiveConflictsWithMemory, extractTopicTokens, hasTopicOverlap, isPermissiveStatement, isRestrictiveDirective, scopesCompatible } from './directives.js';
-import { collectUnextractedTailFromStore, isNewerMemoryRevision, matchesMemoryTemporal, searchAuthorizedFtsEvents, searchAuthorizedFtsMemories } from './query-fts.js';
+import { collectUnextractedTailFromStore, isNewerMemoryRevision, matchesMemoryTemporal, searchFtsWithFallback } from './query-fts.js';
 import { canReadArtifact, canReadEventRecord, canReadMemoryRecord, canUseSidecarReflect, sameCompartmentOrGlobal } from './query-access.js';
 import {
   applyBudget,
@@ -13,7 +13,6 @@ import {
 import { EVENT_CONTEXT_COLS } from './row-mappers.js';
 import type { SidecarCallStatus, SidecarEngineAdapter, SidecarTelemetryTracker } from './sidecar.js';
 import { mapEventRow, type MemoryCoreStore } from './store.js';
-import { buildFtsMatchQuery, buildFtsOrQuery } from './tokenizer.js';
 import {
   type AuthContext, type EntityKind, type EventRecord, MemoryError,
   type MemoryRecord, type RecallItem, type RecallRequest, type RecallResponse,
@@ -67,15 +66,12 @@ export class MemoryQueryEngine {
     };
     const scopeMatchesHint = (scope: string | undefined | null) => sameCompartmentOrGlobal(workHint, scope);
 
-    const matchExpr = buildFtsMatchQuery(req.query) || buildFtsOrQuery(req.query);
-    if (matchExpr) {
-      const targetCount = Math.max(limit * 3, 15);
-      for (const m of searchAuthorizedFtsMemories(this.store, ownerId, matchExpr, req, auth, targetCount)) {
-        push(memoryToItem(m, m.seq > state.indexedThrough ? 'tail_fts' : 'primary'), m);
-      }
-      for (const ev of searchAuthorizedFtsEvents(this.store, ownerId, matchExpr, req, auth, allowPlaybooks, targetCount)) {
-        push(eventToItem(ev, ev.seq > state.indexedThrough ? 'tail_fts' : 'primary'), undefined, ev);
-      }
+    const ftsHits = searchFtsWithFallback(this.store, ownerId, req, auth, allowPlaybooks, Math.max(limit * 3, 15));
+    for (const m of ftsHits.memories) {
+      push(memoryToItem(m, m.seq > state.indexedThrough ? 'tail_fts' : 'primary'), m);
+    }
+    for (const ev of ftsHits.events) {
+      push(eventToItem(ev, ev.seq > state.indexedThrough ? 'tail_fts' : 'primary'), undefined, ev);
     }
 
     if (state.engineStatus !== 'quarantined' && state.engineStatus !== 'offline' && sidecarCandidates.length > 0) {

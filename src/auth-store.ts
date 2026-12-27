@@ -47,6 +47,8 @@ function writeFileSecureAtomic(filePath: string, content: string): void {
   fs.chmodSync(filePath, 0o600);
 }
 
+export const STATIC_TOKEN_PREFIX = 'kms_s_';
+
 export class AuthStore {
   readonly filePath: string;
 
@@ -78,7 +80,7 @@ export class AuthStore {
   }
 
   issueToken(auth: AuthContext, label?: string): IssuedToken {
-    const token = `kms_${randomBytes(24).toString('base64url')}`;
+    const token = `${STATIC_TOKEN_PREFIX}${randomBytes(24).toString('base64url')}`;
     const tokenHash = sha256Hex(token);
     const tokenPrefix = token.slice(0, 10);
     const id = `tok_${randomUUID()}`;
