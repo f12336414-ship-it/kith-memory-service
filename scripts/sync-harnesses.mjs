@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 const MAX_BATCH = 50;
 const MAX_CHECK_BATCH = 500;
@@ -1092,7 +1092,8 @@ async function main() {
   if (!summary.ok) process.exitCode = 2;
 }
 
-const isCli = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+const resolveReal = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+const isCli = Boolean(process.argv[1]) && resolveReal(process.argv[1]) === resolveReal(fileURLToPath(import.meta.url));
 if (isCli) {
   void main().catch((err) => {
     console.error(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));

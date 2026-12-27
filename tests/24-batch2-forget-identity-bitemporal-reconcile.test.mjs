@@ -858,6 +858,26 @@ test('P1 #8: POST /v1/sync/check-events contract and lineage-bound sync-harnesse
     const v3Upgraded = JSON.parse(fs.readFileSync(v2StateFile, 'utf8'));
     assert.equal(v3Upgraded.version, 3);
     assert.equal(v3Upgraded.lineage.datasetId, daemonForeign.store.getDatasetInfo().datasetId);
+
+    // 6. Symlinked CLI invocation executes main() instead of silently exiting 0 (both sync-harnesses and check-architecture):
+    const symSync = path.join(workDir, 'symlink sync-harnesses.mjs');
+    fs.symlinkSync(SYNC_SCRIPT, symSync);
+    let symSyncExit = 0;
+    let symSyncOut = '';
+    try {
+      const r = await execFileAsync(process.execPath, [symSync, '--harness', 'invalid'], { encoding: 'utf8' });
+      symSyncOut = r.stdout;
+    } catch (err) {
+      symSyncExit = err.code ?? 1;
+      symSyncOut = `${err.stdout ?? ''}${err.stderr ?? ''}`;
+    }
+    assert.equal(symSyncExit, 1, 'Symlinked sync-harnesses.mjs must execute CLI and exit 1 on invalid --harness');
+    assert.match(symSyncOut, /--harness must be one of/);
+
+    const symArch = path.join(workDir, 'symlink check-architecture.mjs');
+    fs.symlinkSync(path.join(ROOT_DIR, 'scripts', 'check-architecture.mjs'), symArch);
+    const archSymRes = await execFileAsync(process.execPath, [symArch], { encoding: 'utf8', cwd: ROOT_DIR });
+    assert.match(archSymRes.stdout, /Architecture check passed/);
   } finally {
     await daemonSrc.stop();
     if (daemonCatchup) await daemonCatchup.stop();
