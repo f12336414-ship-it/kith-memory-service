@@ -108,3 +108,64 @@ test('Batch 3B: global vs scoped at dt=0 gives forbid precedence symmetrically, 
     assert.ok(listApplicableActiveConstraints(store, owner, sup, 'ws:x-ops').some((c) => c.polarity === 'forbid'));
   });
 });
+
+test('Root-cause H1: unextracted tail reuses constraint-algebra and preserves carve-out scoped allow at dt=0', async () => {
+  const ts = '2026-12-22T04:00:00.000Z';
+  await withTempStore((store) => {
+    const owner = 'o_h1';
+    const sup = { ownerId: owner, role: 'supervisor-reader' };
+    store.registerWork(owner, 'ws:csdn-ops', 'csdn-ops', 'CSDN 专栏');
+    store.registerWork(owner, 'ws:x-ops', 'x-ops', 'X 运营');
+    store.appendEvents(owner, 'kith', [
+      { sourceEventId: 'g_ban', kind: 'chat.user', actor: 'user', body: '禁止所有平台自动发布，除 CSDN 外', occurredAt: ts, sensitivity: 'public', context: { workId: 'main' } },
+      { sourceEventId: 'c_allow', kind: 'chat.user', actor: 'user', body: '允许自动发布到CSDN', occurredAt: ts, sensitivity: 'public', context: { workId: 'ws:csdn-ops' } },
+    ]);
+    const engine = new MemoryQueryEngine(store);
+    const pending = engine.recall({ query: '自动发布', limit: 10 }, sup);
+    assert.ok(pending.recentUnextractedEvents.some((i) => i.text.includes('允许自动发布到CSDN')), 'unextracted CSDN allow must survive global carve-out ban');
+    assert.ok(pending.recentUnextractedEvents.some((i) => i.text.includes('除 CSDN 外')), 'unextracted global carve-out ban must remain visible');
+  });
+});
+
+test('Root-cause H3: global vs scoped forbid and require_approval supersede cleanly at dt=+1 and project identically', async () => {
+  const ts0 = '2026-12-22T04:00:00.000Z';
+  const tsP = '2026-12-22T04:00:00.001Z';
+  const scenarios = [
+    {
+      name: 'global forbid @ T0, csdn require_approval @ T0+1',
+      events: [
+        { sourceEventId: 'g1', kind: 'chat.user', actor: 'user', body: '严禁所有平台自动发布', occurredAt: ts0, sensitivity: 'public', context: { workId: 'main' } },
+        { sourceEventId: 'c1', kind: 'chat.user', actor: 'user', body: 'CSDN不要自动发布，必须先确认', occurredAt: tsP, sensitivity: 'public', context: { workId: 'ws:csdn-ops' } },
+      ],
+      expectedCsdn: 'ws:csdn-ops:forbid:require_approval',
+    },
+    {
+      name: 'csdn require_approval @ T0, global forbid @ T0+1',
+      events: [
+        { sourceEventId: 'c2', kind: 'chat.user', actor: 'user', body: 'CSDN不要自动发布，必须先确认', occurredAt: ts0, sensitivity: 'public', context: { workId: 'ws:csdn-ops' } },
+        { sourceEventId: 'g2', kind: 'chat.user', actor: 'user', body: '严禁所有平台自动发布', occurredAt: tsP, sensitivity: 'public', context: { workId: 'main' } },
+      ],
+      expectedCsdn: 'global:forbid:forbid',
+    },
+  ];
+  for (const s of scenarios) {
+    await withTempStore((store) => {
+      const owner = 'o_h3';
+      const sup = { ownerId: owner, role: 'supervisor-reader' };
+      store.registerWork(owner, 'ws:csdn-ops', 'csdn-ops', 'CSDN 专栏');
+      store.registerWork(owner, 'ws:x-ops', 'x-ops', 'X 运营');
+      store.appendEvents(owner, 'kith', s.events);
+      drainExtractSync(store, owner);
+      const summary = listApplicableActiveConstraints(store, owner, sup);
+      const summaryRules = summary.map(constraintRecordToPolicyRule);
+      const csdnDirect = listApplicableActiveConstraints(store, owner, sup, 'ws:csdn-ops')
+        .map((c) => `${c.appliesTo}:${c.polarity}:${c.enforcement}`);
+      assert.deepEqual(csdnDirect, [s.expectedCsdn], s.name);
+      for (const ws of ['ws:csdn-ops', 'ws:x-ops']) {
+        const direct = listApplicableActiveConstraints(store, owner, sup, ws).map((c) => `${c.appliesTo}:${c.polarity}:${c.enforcement}`).sort();
+        const projected = resolveEffectiveRules(summaryRules, { targetScope: ws }).map((r) => `${r.appliesTo}:${r.polarity}:${r.enforcement}`).sort();
+        assert.deepEqual(projected, direct, `${s.name} projection mismatch on ${ws}`);
+      }
+    });
+  }
+});

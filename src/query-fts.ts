@@ -1,6 +1,6 @@
-import { compareOccurredAt, enforcementRank } from './constraint-algebra.js';
-import { loadCandidateWorks, resolveDirectiveTargets } from './constraint-scopes.js';
-import { classifyEnforcement, extractTopicTokens, hasTopicOverlap, resolveDirectivePolarity } from './directives.js';
+import { compareOccurredAt, directiveEventsToPolicyRules, enforcementRank, resolveEffectiveRules } from './constraint-algebra.js';
+import { loadCandidateWorks } from './constraint-scopes.js';
+import { classifyEnforcement, resolveDirectivePolarity } from './directives.js';
 import { buildEventScopeClause, buildMemoryScopeClause, canReadEventRecord, canReadMemoryRecord, sameCompartmentOrGlobal } from './query-access.js';
 import { eventToItem, isPlaybookKind } from './query-helpers.js';
 import {
@@ -232,18 +232,22 @@ export function collectUnextractedTailFromStore(
   const dirRows = (store.db.prepare(`${baseSql} AND e.is_directive = 1 ORDER BY ${SQL_TS('e.occurred_at')} DESC, e.seq DESC LIMIT 200`).all(ownerId, extractedThrough, ...tempParams, ...sens.params) as Array<Record<string, unknown>>).map(mapEventRow);
   const dirRank = (ev: EventRecord) => { const p = resolveDirectivePolarity(ev.body ?? ''); return p ? enforcementRank(classifyEnforcement(ev.body ?? '', p), p) : 0; };
   dirRows.sort((a, b) => compareOccurredAt(b.occurredAt, a.occurredAt) || dirRank(b) - dirRank(a) || b.seq - a.seq);
-  const cachedWorks = dirRows.length > 0 ? loadCandidateWorks(store.db, ownerId) : undefined;
-  const seenTopicSets: Array<{ scope: string; tokens: Set<string> }> = [];
-  for (const ev of dirRows) {
-    if (!canReadEventRecord(auth, ev)) continue;
-    if (workHint && ev.context?.workId && ev.context.workId !== workHint && ev.context.workId !== 'global') continue;
-    const targets = resolveDirectiveTargets(store.db, ownerId, ev.context?.workId, ev.body ?? '', cachedWorks).targets;
-    const tokens = extractTopicTokens(ev.body ?? '');
-    const allShadowed = targets.length > 0 && targets.every((t) => seenTopicSets.some((s) => (s.scope === t || s.scope === 'global') && hasTopicOverlap(s.tokens, tokens)));
-    if (allShadowed) continue;
-    if (tokens.size > 0) for (const t of targets) seenTopicSets.push({ scope: t, tokens });
-    activeDirectives.push(ev);
-    if (recentUnextractedEvents.length < 16) recentUnextractedEvents.push(eventToItem(ev, 'unextracted_recency'));
+  const readableDirs = dirRows.filter((ev) =>
+    canReadEventRecord(auth, ev)
+    && (!workHint || !ev.context?.workId || ev.context.workId === workHint || ev.context.workId === 'global')
+  );
+  if (readableDirs.length > 0) {
+    const cachedWorks = loadCandidateWorks(store.db, ownerId);
+    const dirRules = directiveEventsToPolicyRules(store.db, ownerId, readableDirs, cachedWorks);
+    const ruledIds = new Set(dirRules.map((r) => r.id.split(':')[1]));
+    const targetScope = auth.role === 'work-scoped-reader' ? auth.workId : workHint;
+    const effective = resolveEffectiveRules(dirRules, { targetScope, asOf: temporal?.asOf, knownAt: temporal?.knownAt });
+    const survivingIds = new Set(effective.map((r) => r.id.split(':')[1]));
+    for (const ev of readableDirs) {
+      if (ruledIds.has(ev.eventId) && !survivingIds.has(ev.eventId)) continue;
+      activeDirectives.push(ev);
+      if (recentUnextractedEvents.length < 16) recentUnextractedEvents.push(eventToItem(ev, 'unextracted_recency'));
+    }
   }
   if (temporal?.preferTaskEvents) return { recentUnextractedEvents, activeDirectives };
   const winClauses: string[] = [];

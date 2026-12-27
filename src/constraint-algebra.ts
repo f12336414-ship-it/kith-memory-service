@@ -153,7 +153,7 @@ export function resolveEffectiveRules(
         if (other === r || !rulesOverlapAction(r, other)) return false;
         if (other.appliesTo === r.appliesTo) return compareRulePrecedence(other, r) > 0;
         const cmp = compareOccurredAt(other.occurredAt, r.occurredAt);
-        return (cmp > 0 && other.polarity !== r.polarity)
+        return (cmp > 0 && enforcementRank(other.enforcement, other.polarity) !== enforcementRank(r.enforcement, r.polarity))
           || (cmp === 0 && enforcementRank(other.enforcement, other.polarity) > enforcementRank(r.enforcement, r.polarity));
       });
       if (overriddenByCovering) return false;
@@ -168,7 +168,7 @@ export function resolveEffectiveRules(
       if (other.appliesTo !== 'global') return false;
       const cmp = compareOccurredAt(other.occurredAt, r.occurredAt);
       if (!other.excludedScopes.includes(r.appliesTo)) {
-        return (cmp > 0 && other.polarity !== r.polarity)
+        return (cmp > 0 && enforcementRank(other.enforcement, other.polarity) !== enforcementRank(r.enforcement, r.polarity))
           || (cmp === 0 && enforcementRank(other.enforcement, other.polarity) > enforcementRank(r.enforcement, r.polarity));
       }
       return cmp > 0 && other.polarity === 'forbid' && r.polarity === 'forbid';

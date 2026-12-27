@@ -171,9 +171,9 @@ test('Constraint scope recognition handles single-char X, multi-scope, exclusion
     const csdnCsts = listApplicableActiveConstraints(store, owner, { ownerId: owner, role: 'work-scoped-reader', workId: 'work_csdn_ops' });
     assert.equal(csdnCsts.length, 0, 'CSDN is excluded from the global ban and unaffected by X ban');
     const xCsts = listApplicableActiveConstraints(store, owner, { ownerId: owner, role: 'work-scoped-reader', workId: 'work_x_ops' });
-    assert.equal(xCsts.length, 2);
-    assert.equal(xCsts.find((c) => c.enforcement === 'require_approval')?.actionCategory, 'publish');
-    assert.equal(xCsts.find((c) => c.enforcement === 'forbid')?.actionCategory, 'publish');
+    assert.equal(xCsts.length, 1);
+    assert.equal(xCsts[0].enforcement, 'forbid');
+    assert.equal(xCsts[0].actionCategory, 'publish');
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
