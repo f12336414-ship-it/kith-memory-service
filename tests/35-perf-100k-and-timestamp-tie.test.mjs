@@ -166,5 +166,14 @@ test('Issue 3: 100k-row composite window + keyword + preferTaskEvents stays fast
     assert.equal(followRes.items.length, 5);
     assert.ok(followRes.items.every((it) => it.kind === 'task.receipt'));
     assert.ok(followMs < 50, `follow-up window query took ${followMs.toFixed(1)}ms (budget <50ms)`);
+
+    // Wide window (>4,000 rows, forces FTS-first CROSS JOIN path) stays fast and accurate
+    const wideFrom = '2025-12-01T00:00:00.000Z';
+    const t3 = performance.now();
+    const wideRes = engine.recall({ query: '面试', occurredFrom: wideFrom, occurredTo: to, preferTaskEvents: true, limit: 5 }, sup);
+    const wideMs = performance.now() - t3;
+    assert.equal(wideRes.items.length, 5);
+    assert.ok(wideRes.items.every((it) => it.kind === 'task.receipt'));
+    assert.ok(wideMs < 200, `wide (>4000 rows) interview window took ${wideMs.toFixed(1)}ms (budget <200ms)`);
   });
 });

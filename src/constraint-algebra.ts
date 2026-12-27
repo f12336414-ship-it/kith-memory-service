@@ -152,7 +152,9 @@ export function resolveEffectiveRules(
       const overriddenByCovering = covering.some((other) => {
         if (other === r || !rulesOverlapAction(r, other)) return false;
         if (other.appliesTo === r.appliesTo) return compareRulePrecedence(other, r) > 0;
-        return compareOccurredAt(other.occurredAt, r.occurredAt) > 0 && other.polarity !== r.polarity;
+        const cmp = compareOccurredAt(other.occurredAt, r.occurredAt);
+        return (cmp > 0 && other.polarity !== r.polarity)
+          || (cmp === 0 && enforcementRank(other.enforcement, other.polarity) > enforcementRank(r.enforcement, r.polarity));
       });
       if (overriddenByCovering) return false;
       return !carveOuts.some((other) =>
@@ -163,11 +165,13 @@ export function resolveEffectiveRules(
     surviving = inTime.filter((r) => !inTime.some((other) => {
       if (other === r || !rulesOverlapAction(r, other)) return false;
       if (other.appliesTo === r.appliesTo) return compareRulePrecedence(other, r) > 0;
+      if (other.appliesTo !== 'global') return false;
       const cmp = compareOccurredAt(other.occurredAt, r.occurredAt);
-      if (cmp === 0 && other.polarity === 'forbid' && r.polarity === 'allow') return true;
-      if (other.appliesTo !== 'global' || cmp <= 0) return false;
-      if (!other.excludedScopes.includes(r.appliesTo)) return other.polarity !== r.polarity;
-      return other.polarity === 'forbid' && r.polarity === 'forbid';
+      if (!other.excludedScopes.includes(r.appliesTo)) {
+        return (cmp > 0 && other.polarity !== r.polarity)
+          || (cmp === 0 && enforcementRank(other.enforcement, other.polarity) > enforcementRank(r.enforcement, r.polarity));
+      }
+      return cmp > 0 && other.polarity === 'forbid' && r.polarity === 'forbid';
     }));
   }
 
