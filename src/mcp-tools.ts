@@ -73,16 +73,21 @@ export function buildMcpTools(opts: {
         required: ['query'],
         properties: {
           query: { type: 'string' }, work_hint: { type: 'string' }, as_of: { type: 'string' },
-          known_at: { type: 'string' }, limit: { type: 'number' }, max_chars: { type: 'number' },
+          known_at: { type: 'string' }, occurred_from: { type: 'string' }, occurred_to: { type: 'string' },
+          limit: { type: 'number' }, max_chars: { type: 'number' },
           include_playbook_history: { type: 'boolean' }, sidecar_budget_ms: { type: 'number' },
         },
       },
       run: async (args, auth) => {
+        const occurredFrom = optString(args, 'occurred_from');
+        const occurredTo = optString(args, 'occurred_to');
         const req = {
-          query: reqString(args, 'query'),
+          query: occurredFrom || occurredTo ? (optString(args, 'query') ?? '') : reqString(args, 'query'),
           workHint: optString(args, 'work_hint'),
           asOf: optString(args, 'as_of'),
           knownAt: optString(args, 'known_at'),
+          occurredFrom,
+          occurredTo,
           limit: optNumber(args, 'limit'),
           maxChars: optNumber(args, 'max_chars'),
           includePlaybookHistory: optBool(args, 'include_playbook_history') === true,
@@ -97,7 +102,7 @@ export function buildMcpTools(opts: {
         } else if (state.engineStatus === 'quarantined' || state.engineStatus === 'offline') {
           sidecarStatus = 'quarantined';
           sidecarTelemetry?.recordSkipped('quarantined');
-        } else if (auth.restrictedNoPrivate || budgetMs === 0) {
+        } else if (auth.restrictedNoPrivate || budgetMs === 0 || req.query.trim() === '') {
           sidecarStatus = 'disabled';
         } else {
           const r = await runSidecarWithBudget(

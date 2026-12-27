@@ -1,6 +1,7 @@
 import { constraintRelevantToRecall, listApplicableActiveConstraints, matchForbidConstraints } from './constraints.js';
 import { directiveConflictsWithMemory, extractTopicTokens, hasTopicOverlap, isPermissiveStatement, isRestrictiveDirective, scopesCompatible } from './directives.js';
 import { collectUnextractedTailFromStore, isNewerMemoryRevision, matchesMemoryTemporal, searchFtsWithFallback } from './query-fts.js';
+import { filterHistoricalSourceEventIds, isLatestMemoryAtKnownAt, matchesEventTemporal } from './query-temporal.js';
 import { canReadArtifact, canReadEventRecord, canReadMemoryRecord, canUseSidecarReflect, sameCompartmentOrGlobal } from './query-access.js';
 import {
   applyBudget,
@@ -78,10 +79,11 @@ export class MemoryQueryEngine {
       for (const cand of sidecarCandidates.filter(passesSidecarGate).sort((a, b) => sidecarRankScore(b) - sidecarRankScore(a))) {
         if (cand.targetKind === 'memory') {
           const m = this.store.getMemoryById(ownerId, cand.targetId, cand.revision);
-          if (m && matchesMemoryTemporal(m, req) && canReadMemoryRecord(auth, m) && scopeMatchesHint(m.appliesTo)) push(memoryToItem(m, 'sidecar'), m);
+          const isLatestOk = !req.knownAt || Boolean(req.asOf) || (m ? isLatestMemoryAtKnownAt(this.store, ownerId, m, req.knownAt) : false);
+          if (m && matchesMemoryTemporal(m, req) && isLatestOk && canReadMemoryRecord(auth, m) && scopeMatchesHint(m.appliesTo)) push(memoryToItem(m, 'sidecar'), m);
         } else {
           const ev = this.store.getEventById(ownerId, cand.targetId);
-          if (ev && !ev.deletedAt && ev.body && (!req.asOf || ev.occurredAt <= req.asOf) && (!req.knownAt || ev.recordedAt <= req.knownAt) && (allowPlaybooks || !isPlaybookKind(ev.kind)) && canReadEventRecord(auth, ev) && (!workHint || ev.context?.workId === workHint || auth.grantedEventIds?.includes(ev.eventId))) {
+          if (ev && !ev.deletedAt && ev.body && matchesEventTemporal(ev, req) && (allowPlaybooks || !isPlaybookKind(ev.kind)) && canReadEventRecord(auth, ev) && (!workHint || ev.context?.workId === workHint || auth.grantedEventIds?.includes(ev.eventId))) {
             push(eventToItem(ev, 'sidecar'), undefined, ev);
           }
         }
@@ -91,7 +93,7 @@ export class MemoryQueryEngine {
     const activeConstraints = listApplicableActiveConstraints(this.store, ownerId, auth, workHint);
     const forbidConstraints = activeConstraints.filter((c) => c.polarity === 'forbid');
     const triggeredConstraintIds = new Set<string>();
-    const { recentUnextractedEvents: rawUnextracted, activeDirectives } = collectUnextractedTailFromStore(this.store, ownerId, state.extractedThrough, committedSeq, auth, workHint, { asOf: req.asOf, knownAt: req.knownAt });
+    const { recentUnextractedEvents: rawUnextracted, activeDirectives } = collectUnextractedTailFromStore(this.store, ownerId, state.extractedThrough, committedSeq, auth, workHint, { asOf: req.asOf, knownAt: req.knownAt, occurredFrom: req.occurredFrom, occurredTo: req.occurredTo });
     const isSuppressedEvent = (ev: EventRecord, recordTrigger: boolean): boolean => {
       if (!ev.body || !isPermissiveStatement(ev.body)) return false;
       const evScope = ev.context?.workId ?? 'global';
@@ -131,8 +133,11 @@ export class MemoryQueryEngine {
       filteredItems.push(entry.item);
     }
 
-    const items = applyBudget(dedupRecallItems(filteredItems), limit, maxChars);
-    const relevantConstraints = forbidConstraints.filter((c) => constraintRelevantToRecall(c, req.query, triggeredConstraintIds, items));
+    const budgeted = applyBudget(dedupRecallItems(filteredItems), limit, maxChars);
+    const items = filterHistoricalSourceEventIds(this.store, ownerId, budgeted, req);
+    const relevantConstraints = req.query.trim() === ''
+      ? forbidConstraints
+      : forbidConstraints.filter((c) => constraintRelevantToRecall(c, req.query, triggeredConstraintIds, items));
     return {
       items,
       activeConstraints: relevantConstraints.map(constraintToItem),

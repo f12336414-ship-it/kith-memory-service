@@ -4,10 +4,15 @@ import {
   buildMemoryScopeClause,
   canReadEventRecord,
   canReadMemoryRecord,
-  getEffectiveSensitivities,
   sameCompartmentOrGlobal,
 } from './query-access.js';
 import { eventToItem, isPlaybookKind } from './query-helpers.js';
+import {
+  buildSensitivityClause,
+  LATEST_AT_KNOWN_AT_SQL,
+  matchesEventTemporal,
+  searchAuthorizedWindowEvents,
+} from './query-temporal.js';
 import { EVENT_CONTEXT_COLS } from './row-mappers.js';
 import { normalizeCompartment } from './sensitivity.js';
 import { mapEventRow, mapMemoryRow, type MemoryCoreStore } from './store.js';
@@ -31,13 +36,6 @@ export interface RelaxedMatchOpts {
 const MAX_FTS_BATCHES = 10;
 const MAX_FTS_SCAN_ROWS = 2000;
 
-function buildSensitivityClause(auth: AuthContext, col: string): { sql: string; params: string[] } {
-  const allowed = getEffectiveSensitivities(auth);
-  if (allowed.length === 0) return { sql: 'AND 0', params: [] };
-  const placeholders = allowed.map(() => '?').join(', ');
-  return { sql: `AND ${col} IN (${placeholders})`, params: allowed };
-}
-
 export function isNewerMemoryRevision(cand: MemoryRecord, prev: MemoryRecord): boolean {
   const candMs = Date.parse(cand.validFrom);
   const prevMs = Date.parse(prev.validFrom);
@@ -50,6 +48,8 @@ export function isNewerMemoryRevision(cand: MemoryRecord, prev: MemoryRecord): b
 export function matchesMemoryTemporal(m: MemoryRecord, req: RecallRequest): boolean {
   if (m.status === 'quarantined') return false;
   if (m.status === 'withdrawn' && m.value === '[deleted]') return false;
+  if (req.occurredFrom && m.validFrom < req.occurredFrom) return false;
+  if (req.occurredTo && m.validFrom > req.occurredTo) return false;
   if (req.asOf) {
     if (!(m.validFrom <= req.asOf && (!m.validTo || m.validTo > req.asOf))) return false;
     if (req.knownAt) return m.recordedAt <= req.knownAt && (!m.recordedTo || m.recordedTo > req.knownAt);
@@ -78,6 +78,8 @@ export function searchAuthorizedFtsMemories(
   const clauses: string[] = ['memories_fts MATCH ?', 'm.owner_id = ?', "m.status != 'quarantined'"];
   const baseParams: Array<string | number> = [matchExpr, ownerId];
 
+  if (req.occurredFrom) { clauses.push('m.valid_from >= ?'); baseParams.push(req.occurredFrom); }
+  if (req.occurredTo) { clauses.push('m.valid_from <= ?'); baseParams.push(req.occurredTo); }
   if (req.asOf) {
     clauses.push('m.valid_from <= ?', '(m.valid_to IS NULL OR m.valid_to > ?)');
     baseParams.push(req.asOf, req.asOf);
@@ -88,8 +90,8 @@ export function searchAuthorizedFtsMemories(
       clauses.push("m.status != 'withdrawn'", 'm.recorded_to IS NULL');
     }
   } else if (req.knownAt) {
-    clauses.push('m.recorded_at <= ?', '(m.recorded_to IS NULL OR m.recorded_to > ?)', "NOT (m.status = 'withdrawn' AND m.value = '[deleted]')");
-    baseParams.push(req.knownAt, req.knownAt);
+    clauses.push('m.recorded_at <= ?', '(m.recorded_to IS NULL OR m.recorded_to > ?)', "NOT (m.status = 'withdrawn' AND m.value = '[deleted]')", LATEST_AT_KNOWN_AT_SQL);
+    baseParams.push(req.knownAt, req.knownAt, req.knownAt, req.knownAt);
   } else {
     clauses.push("m.status = 'active'", 'm.recorded_to IS NULL');
   }
@@ -156,6 +158,8 @@ export function searchAuthorizedFtsEvents(
   if (!allowPlaybooks) {
     clauses.push("e.kind NOT LIKE 'playbook\\_%' ESCAPE '\\'", "e.kind NOT LIKE 'playbook.%'");
   }
+  if (req.occurredFrom) { clauses.push('e.occurred_at >= ?'); baseParams.push(req.occurredFrom); }
+  if (req.occurredTo) { clauses.push('e.occurred_at <= ?'); baseParams.push(req.occurredTo); }
   if (req.asOf) {
     clauses.push('e.occurred_at <= ?');
     baseParams.push(req.asOf);
@@ -182,7 +186,7 @@ export function searchAuthorizedFtsEvents(
       for (const row of rows) {
         const ev = mapEventRow(row);
         if (ev.deletedAt || !ev.body || (!allowPlaybooks && isPlaybookKind(ev.kind))) continue;
-        if ((req.asOf && ev.occurredAt > req.asOf) || (req.knownAt && ev.recordedAt > req.knownAt)) continue;
+        if (!matchesEventTemporal(ev, req)) continue;
         if (!canReadEventRecord(auth, ev)) continue;
         if (workHint && normalizeCompartment(ev.context?.workId) !== hintComp && !auth.grantedEventIds?.includes(ev.eventId)) continue;
         if (relaxed ? !matchesRelaxedQueryTokens(ev.body, relaxed.tokens, relaxed.minHits) : !matchesExactQueryTerms(ev.body, req.query)) continue;
@@ -204,7 +208,7 @@ export function collectUnextractedTailFromStore(
   committedSeq: number,
   auth: AuthContext,
   workHint?: string,
-  temporal?: { asOf?: string; knownAt?: string }
+  temporal?: { asOf?: string; knownAt?: string; occurredFrom?: string; occurredTo?: string }
 ): { recentUnextractedEvents: RecallItem[]; activeDirectives: EventRecord[] } {
   const recentUnextractedEvents: RecallItem[] = [];
   const activeDirectives: EventRecord[] = [];
@@ -229,7 +233,12 @@ export function collectUnextractedTailFromStore(
     activeDirectives.push(ev);
     if (recentUnextractedEvents.length < 16) recentUnextractedEvents.push(eventToItem(ev, 'unextracted_recency'));
   }
-  const chatRows = store.db.prepare(`${baseSql} AND e.is_directive = 0 AND e.kind IN ('user_message', 'chat.user') ORDER BY e.seq DESC LIMIT 8`).all(ownerId, extractedThrough, ...tempParams, ...sens.params) as Array<Record<string, unknown>>;
+  const winClauses: string[] = [];
+  const winParams: string[] = [];
+  if (temporal?.occurredFrom) { winClauses.push('e.occurred_at >= ?'); winParams.push(temporal.occurredFrom); }
+  if (temporal?.occurredTo) { winClauses.push('e.occurred_at <= ?'); winParams.push(temporal.occurredTo); }
+  const winSql = winClauses.length > 0 ? ` AND ${winClauses.join(' AND ')}` : '';
+  const chatRows = store.db.prepare(`${baseSql} AND e.is_directive = 0 AND e.kind IN ('user_message', 'chat.user')${winSql} ORDER BY e.seq DESC LIMIT 8`).all(ownerId, extractedThrough, ...tempParams, ...sens.params, ...winParams) as Array<Record<string, unknown>>;
   let chatAdded = 0;
   for (const row of chatRows) {
     const ev = mapEventRow(row);
@@ -249,6 +258,9 @@ export function searchFtsWithFallback(
   allowPlaybooks: boolean,
   targetCount: number
 ): { memories: MemoryRecord[]; events: EventRecord[] } {
+  if (req.query.trim() === '' && (req.occurredFrom || req.occurredTo)) {
+    return { memories: [], events: searchAuthorizedWindowEvents(store, ownerId, req, auth, allowPlaybooks, targetCount) };
+  }
   const strictExpr = buildFtsMatchQuery(req.query) || buildFtsOrQuery(req.query);
   if (!strictExpr) return { memories: [], events: [] };
   let memories = searchAuthorizedFtsMemories(store, ownerId, strictExpr, req, auth, targetCount);

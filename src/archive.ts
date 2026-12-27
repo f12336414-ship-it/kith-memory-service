@@ -19,6 +19,7 @@ import {
   validateArchiveJsonlExtensions, verifyTombstoneFreshness, writeJsonl,
 } from './archive-helpers.js';
 import { scrubForgottenArchiveRowsInSnap } from './archive-scrub.js';
+import { repairMemoryTimelineAfterWithdrawInTx } from './bitemporal-repair.js';
 import { bumpDatasetEpoch, getDatasetInfo } from './dataset-lineage.js';
 import { isDirectiveEvent } from './directives.js';
 import { buildTombstoneLookup, isArchivedEventTombstoned } from './event-identity.js';
@@ -280,9 +281,8 @@ export function importArchive(archiveDir: string, targetDataDir: string, opts: I
         store.db.prepare('INSERT INTO pending_relations (owner_id, from_kind, from_id, type, target_source_id, target_source_event_id, created_at, expires_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
           .run(String(g.owner_id), String(g.from_kind), String(g.from_id), String(g.type), String(g.target_source_id), String(g.target_source_event_id), String(g.created_at), String(g.expires_at), 'pending');
       }
-      for (const item of memClosure.toRegenerate) {
-        regenerateMemoryFromEvidenceInTx(store, item.ownerId, item.memoryId, item.revision, { enqueueSidecarJob: false, nowIso });
-      }
+      for (const item of memClosure.toRegenerate) regenerateMemoryFromEvidenceInTx(store, item.ownerId, item.memoryId, item.revision, { enqueueSidecarJob: false, nowIso });
+      for (const item of memClosure.affectedMemoryKeys) repairMemoryTimelineAfterWithdrawInTx(store, item.ownerId, item.memoryId, nowIso, { enqueueSidecarJob: false });
       const curInfo = getDatasetInfo(store.db);
       const baseEpoch = Math.max(curInfo.epoch, importedEpoch, 1);
       const targetDsId = typeof manifest.dataset_id === 'string' && manifest.dataset_id.trim() ? manifest.dataset_id.trim() : curInfo.datasetId;

@@ -154,7 +154,7 @@ export function regenerateMemoryFromEvidenceInTx(
     store.db.prepare('DELETE FROM cognition_proposals WHERE owner_id = ? AND conflict_memory_id = ?').run(ownerId, memoryId);
     pruneUnreferencedMemoryEventRelations(store, ownerId, memoryId);
     const tombstoneHash = recordMemoryWithdrawalTombstoneInTx(store, ownerId, memoryId, revision, opId, nowIso);
-    repairMemoryTimelineAfterWithdrawInTx(store, ownerId, memoryId, nowIso);
+    repairMemoryTimelineAfterWithdrawInTx(store, ownerId, memoryId, nowIso, { enqueueSidecarJob: enqueueSidecar });
     if (enqueueSidecar) store.enqueueJob(ownerId, 'memory', memoryId, revision, 'remove_memory', nowIso);
     store.db.prepare('INSERT INTO audit_log (owner_id, action, detail_json, recorded_at) VALUES (?, ?, ?, ?)')
       .run(ownerId, 'memory_regeneration_withdrawn', JSON.stringify({ memoryId, revision, tombstoneHash }), nowIso);
@@ -194,7 +194,7 @@ export function regenerateMemoryFromEvidenceInTx(
   for (const eid of provingEventIds) {
     store.db.prepare(`INSERT OR IGNORE INTO relations (owner_id, from_kind, from_id, type, to_kind, to_id, created_at) VALUES (?, 'memory', ?, 'evidenced_by', 'event', ?, ?)`).run(ownerId, memoryId, eid, nowIso);
   }
-  repairMemoryTimelineAfterWithdrawInTx(store, ownerId, memoryId, nowIso);
+  repairMemoryTimelineAfterWithdrawInTx(store, ownerId, memoryId, nowIso, { enqueueSidecarJob: enqueueSidecar });
   const seq = store.nextSeq(ownerId);
   store.recordChange(ownerId, seq, 'memory', memoryId, 'memory_regenerated', revision, null, nowIso);
   if (enqueueSidecar) store.enqueueJob(ownerId, 'memory', memoryId, revision, 'upsert_memory', nowIso);
@@ -222,13 +222,22 @@ export function importArchiveMemoriesWithClosureInTx(
   store: MemoryCoreStore,
   rows: readonly Record<string, unknown>[],
   ctx: ArchiveClosureContext
-): { suppressedCount: number; toRegenerate: Array<{ ownerId: string; memoryId: string; revision: number }> } {
+): {
+  suppressedCount: number;
+  toRegenerate: Array<{ ownerId: string; memoryId: string; revision: number }>;
+  affectedMemoryKeys: Array<{ ownerId: string; memoryId: string }>;
+} {
   let suppressedCount = 0;
   const toRegenerate: Array<{ ownerId: string; memoryId: string; revision: number }> = [];
+  const withdrawnRevs: Array<{ ownerId: string; memoryId: string; revision: number }> = [];
+  const affectedMap = new Map<string, { ownerId: string; memoryId: string }>();
+  const trackAffected = (ownerId: string, memoryId: string) => {
+    const k = `${ownerId}|${memoryId}`;
+    if (!affectedMap.has(k)) affectedMap.set(k, { ownerId, memoryId });
+  };
   const insMem = store.db.prepare(
     'INSERT OR REPLACE INTO memories (memory_id, revision, owner_id, kind, subject_key, subject, value, applies_to, basis, status, generator_version, valid_from, valid_to, recorded_at, recorded_to, seq, source_event_ids_json, artifact_ids_json, metadata_json, sensitivity, extensions_json, critical_extensions_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
   );
-  const withdrawnRevs: Array<{ ownerId: string; memoryId: string; revision: number }> = [];
   for (let idx = 0; idx < rows.length; idx += 1) {
     const m = rows[idx];
     const ownerId = String(m.owner_id), memoryId = String(m.memory_id), revision = Number(m.revision);
@@ -246,43 +255,24 @@ export function importArchiveMemoriesWithClosureInTx(
     });
     const ext = extractExtensionsWithUnknowns(m, MEMORY_KNOWN_FIELDS, `memories.jsonl:${idx + 1}`);
     const needsClosure = !directBlocked && (m.status === 'quarantined' || (rawSources.length > 0 && isSourceCompromised));
-
     if (directBlocked || (needsClosure && remaining.length === 0)) {
       suppressedCount += 1;
-      insMem.run(
-        memoryId, revision, ownerId, String(m.kind), `deleted:${memoryId}`, '[deleted]',
-        '[deleted]', String(m.applies_to), String(m.basis), 'withdrawn', String(m.generator_version),
-        String(m.valid_from), (m.valid_to ?? null) as string | null, String(m.recorded_at),
-        String(m.recorded_to ?? ctx.nowIso), Number(m.seq), '[]', String(m.artifact_ids_json),
-        null, normalizeArchiveSensitivity(m.sensitivity), null, null
-      );
+      trackAffected(ownerId, memoryId);
+      insMem.run(memoryId, revision, ownerId, String(m.kind), `deleted:${memoryId}`, '[deleted]', '[deleted]', String(m.applies_to), String(m.basis), 'withdrawn', String(m.generator_version), String(m.valid_from), (m.valid_to ?? null) as string | null, String(m.recorded_at), String(m.recorded_to ?? ctx.nowIso), Number(m.seq), '[]', String(m.artifact_ids_json), null, normalizeArchiveSensitivity(m.sensitivity), null, null);
       if (needsClosure) withdrawnRevs.push({ ownerId, memoryId, revision });
     } else if (needsClosure) {
       suppressedCount += 1;
-      insMem.run(
-        memoryId, revision, ownerId, String(m.kind), String(m.subject_key), String(m.subject),
-        '[quarantined]', String(m.applies_to), String(m.basis), 'quarantined', String(m.generator_version),
-        String(m.valid_from), (m.valid_to ?? null) as string | null, String(m.recorded_at),
-        (m.recorded_to ?? null) as string | null, Number(m.seq), JSON.stringify(remaining),
-        String(m.artifact_ids_json), null, normalizeArchiveSensitivity(m.sensitivity), null, null
-      );
+      trackAffected(ownerId, memoryId);
+      insMem.run(memoryId, revision, ownerId, String(m.kind), String(m.subject_key), String(m.subject), '[quarantined]', String(m.applies_to), String(m.basis), 'quarantined', String(m.generator_version), String(m.valid_from), (m.valid_to ?? null) as string | null, String(m.recorded_at), (m.recorded_to ?? null) as string | null, Number(m.seq), JSON.stringify(remaining), String(m.artifact_ids_json), null, normalizeArchiveSensitivity(m.sensitivity), null, null);
       toRegenerate.push({ ownerId, memoryId, revision });
     } else {
-      insMem.run(
-        memoryId, revision, ownerId, String(m.kind), String(m.subject_key), String(m.subject),
-        String(m.value), String(m.applies_to), String(m.basis), String(m.status), String(m.generator_version),
-        String(m.valid_from), (m.valid_to ?? null) as string | null, String(m.recorded_at),
-        (m.recorded_to ?? null) as string | null, Number(m.seq), String(m.source_event_ids_json),
-        String(m.artifact_ids_json), (m.metadata_json ?? null) as string | null,
-        normalizeArchiveSensitivity(m.sensitivity), ext.extensionsJson, ext.criticalExtensionsJson
-      );
+      insMem.run(memoryId, revision, ownerId, String(m.kind), String(m.subject_key), String(m.subject), String(m.value), String(m.applies_to), String(m.basis), String(m.status), String(m.generator_version), String(m.valid_from), (m.valid_to ?? null) as string | null, String(m.recorded_at), (m.recorded_to ?? null) as string | null, Number(m.seq), String(m.source_event_ids_json), String(m.artifact_ids_json), (m.metadata_json ?? null) as string | null, normalizeArchiveSensitivity(m.sensitivity), ext.extensionsJson, ext.criticalExtensionsJson);
     }
   }
-
   for (const w of withdrawnRevs) {
     recordMemoryWithdrawalTombstoneInTx(store, w.ownerId, w.memoryId, w.revision, `restore_closure:${w.memoryId}@r${w.revision}`, ctx.nowIso);
   }
-  return { suppressedCount, toRegenerate };
+  return { suppressedCount, toRegenerate, affectedMemoryKeys: [...affectedMap.values()] };
 }
 
 function parseSourceIds(raw: unknown): string[] {

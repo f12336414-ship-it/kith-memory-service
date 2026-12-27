@@ -20,8 +20,10 @@ export function repairMemoryTimelineAfterWithdrawInTx(
   store: MutationStorePort,
   ownerId: string,
   memoryId: string,
-  nowIso: string
+  nowIso: string,
+  opts?: { enqueueSidecarJob?: boolean }
 ): number {
+  const enqueueSidecar = opts?.enqueueSidecarJob !== false;
   const rows = store.db.prepare(
     `SELECT revision, status, subject, value, applies_to, valid_from, valid_to
      FROM memories
@@ -50,7 +52,7 @@ export function repairMemoryTimelineAfterWithdrawInTx(
     insFts.run(memoryId, row.revision, ownerId, row.applies_to, tokenizeForFts(`${row.subject} ${row.value}`));
     const seq = store.nextSeq(ownerId);
     store.recordChange(ownerId, seq, 'memory', memoryId, 'memory_corrected', row.revision, null, nowIso);
-    store.enqueueJob(ownerId, 'memory', memoryId, row.revision, 'upsert_memory', nowIso);
+    if (enqueueSidecar) store.enqueueJob(ownerId, 'memory', memoryId, row.revision, 'upsert_memory', nowIso);
     repaired += 1;
   }
   return repaired;

@@ -188,6 +188,8 @@ export interface RecallRequest {
   workHint?: string;
   asOf?: string;
   knownAt?: string;
+  occurredFrom?: string;
+  occurredTo?: string;
   limit?: number;
   maxChars?: number;
   includePlaybookHistory?: boolean;
