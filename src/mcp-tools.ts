@@ -265,14 +265,20 @@ export function buildMcpTools(opts: {
         required: ['target_kind', 'target_id', 'operation_id'],
         properties: {
           target_kind: { type: 'string', enum: ['event', 'memory', 'artifact'] },
-          target_id: { type: 'string' }, operation_id: { type: 'string' }, reason: { type: 'string' },
+          target_id: { type: 'string' }, operation_id: { type: 'string' },
+          expected_revision: { type: 'number' }, reason: { type: 'string' },
         },
       },
       run: async (args, auth) => {
+        const rawRev = optNumber(args, 'expected_revision');
+        if (rawRev !== undefined && (!Number.isSafeInteger(rawRev) || rawRev < 1)) {
+          throw new McpParamError('expected_revision must be a positive integer');
+        }
         const result = store.forgetSource(auth.ownerId, {
           targetKind: reqEnum(args, 'target_kind', ['event', 'memory', 'artifact'] as const),
           targetId: reqString(args, 'target_id'),
           operationId: reqString(args, 'operation_id'),
+          ...(rawRev !== undefined ? { expectedRevision: rawRev } : {}),
           reason: optString(args, 'reason'),
         });
         if (onForget) await onForget(auth.ownerId, result);

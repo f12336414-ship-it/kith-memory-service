@@ -12,14 +12,14 @@ import type { AuthContext, EventRecord, MemoryRecord, RecallItem, RecallRequest 
 export const SQL_TS = (col: string): string => `strftime('%Y-%m-%dT%H:%M:%fZ', ${col})`;
 
 export const TASK_EVENT_PRIORITY_SQL =
-  `CASE WHEN e.kind IN ('task.receipt', 'task.status', 'mission.status', 'mission.node_status') THEN 0`
-  + ` WHEN e.kind LIKE 'task.%' OR e.kind LIKE 'mission.%' OR (e.kind = 'chat.system' AND e.body LIKE '[后台任务回执 %') THEN 1`
+  `CASE WHEN e.kind IN ('task.receipt', 'task.status', 'mission.status', 'mission.node_status', 'goal.run.accepted') THEN 0`
+  + ` WHEN e.kind LIKE 'task.%' OR e.kind LIKE 'mission.%' OR e.kind LIKE 'goal.%' OR (e.kind = 'chat.system' AND e.body LIKE '[后台任务回执 %') THEN 1`
   + ` ELSE 2 END ASC`;
 
 export function taskEventPriority(item: { kind?: string; text?: string }): number {
   const k = item.kind ?? '';
-  if (k === 'task.receipt' || k === 'task.status' || k === 'mission.status' || k === 'mission.node_status') return 0;
-  if (k.startsWith('task.') || k.startsWith('mission.') || (k === 'chat.system' && (item.text ?? '').startsWith('[后台任务回执 '))) return 1;
+  if (k === 'task.receipt' || k === 'task.status' || k === 'mission.status' || k === 'mission.node_status' || k === 'goal.run.accepted') return 0;
+  if (k.startsWith('task.') || k.startsWith('mission.') || k.startsWith('goal.') || (k === 'chat.system' && (item.text ?? '').startsWith('[后台任务回执 '))) return 1;
   return 2;
 }
 

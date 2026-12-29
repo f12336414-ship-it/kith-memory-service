@@ -9,7 +9,7 @@ import {
   withdrawMemoryNoTx,
 } from './store-mutations-inner.js';
 import { sha256Hex } from './tokenizer.js';
-import type { ForgetRequest, ForgetResult, MemoryCorrectionInput, MemoryInput, MemoryRecord } from './types.js';
+import { type ForgetRequest, type ForgetResult, type MemoryCorrectionInput, MemoryError, type MemoryInput, type MemoryRecord } from './types.js';
 
 export { correctMemoryNoTx, createMemoryNoTx, withdrawMemoryNoTx };
 
@@ -200,6 +200,13 @@ export function forgetSourceInTx(store: ForgetStorePort, ownerId: string, req: F
       }
     } else if (req.targetKind === 'memory') {
       const m = store.getMemoryById(ownerId, req.targetId);
+      if (req.expectedRevision !== undefined && (!m || m.status !== 'active' || m.revision !== req.expectedRevision)) {
+        throw new MemoryError(
+          'REVISION_CONFLICT',
+          `Expected revision ${req.expectedRevision}, found ${m ? `${m.revision} (${m.status})` : 'missing'}`,
+          409
+        );
+      }
       if (m) {
         revokedMemoryIds.push(m.memoryId);
         const keyHash = sha256Hex(`${ownerId}|memory|${m.memoryId}`);

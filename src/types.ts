@@ -263,6 +263,7 @@ export interface ForgetRequest {
   targetKind: 'event' | 'memory' | 'artifact';
   targetId: string;
   operationId: string;
+  expectedRevision?: number;
   reason?: string;
 }
 
