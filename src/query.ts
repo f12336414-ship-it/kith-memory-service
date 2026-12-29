@@ -6,6 +6,7 @@ import {
 import { constraintRelevantToRecall, listApplicableActiveConstraints, loadCandidateWorks, resolveDirectiveTargets, type CandidateWorksMap } from './constraints.js';
 import { isPermissiveStatement } from './directives.js';
 import { collectUnextractedTailFromStore, isNewerMemoryRevision, matchesMemoryTemporal, searchFtsWithFallback } from './query-fts.js';
+import { balanceDefaultRecall } from './query-recall-balance.js';
 import {
   batchLoadEventStamps, filterHistoricalSourceEventIds, isLatestMemoryAtKnownAt, matchesEventTemporal,
   normalizeIsoUtc, queryTimelineBatch, resolveMemoryStamp, taskEventPriority,
@@ -147,7 +148,7 @@ export class MemoryQueryEngine {
       filteredItems.push(entry.item);
     }
 
-    const ordered = req.preferTaskEvents ? [...filteredItems].sort((a, b) => taskEventPriority(a) - taskEventPriority(b)) : filteredItems;
+    const ordered = req.preferTaskEvents ? [...filteredItems].sort((a, b) => taskEventPriority(a) - taskEventPriority(b)) : balanceDefaultRecall(filteredItems, limit);
     const budgeted = applyBudget(dedupRecallItems(ordered), limit, maxChars);
     const items = filterHistoricalSourceEventIds(this.store, ownerId, budgeted, req);
     const relevantConstraints = req.query.trim() === ''

@@ -3,6 +3,7 @@ import { loadCandidateWorks } from './constraint-scopes.js';
 import { classifyEnforcement, resolveDirectivePolarity } from './directives.js';
 import { buildEventScopeClause, buildMemoryScopeClause, canReadEventRecord, canReadMemoryRecord, sameCompartmentOrGlobal } from './query-access.js';
 import { eventToItem, isPlaybookKind } from './query-helpers.js';
+import { appendSupplementalUserEventsFts } from './query-recall-balance.js';
 import {
   buildSensitivityClause, countWindowEventsBounded, LATEST_AT_KNOWN_AT_SQL, matchesEventTemporal,
   normalizeIsoUtc, parseIsoMs, searchAuthorizedWindowEvents, SQL_TS, TASK_EVENT_PRIORITY_SQL,
@@ -200,9 +201,13 @@ export function searchAuthorizedFtsEvents(
         if (workHint && normalizeCompartment(ev.context?.workId) !== hintComp && !auth.grantedEventIds?.includes(ev.eventId)) continue;
         if (relaxed ? !matchesRelaxedQueryTokens(ev.body, relaxed.tokens, relaxed.minHits) : !matchesExactQueryTerms(ev.body, req.query)) continue;
         collected.push(ev);
-        if (collected.length >= targetCount) return collected;
+        if (collected.length >= targetCount) break;
       }
-      if (rows.length < batchSize) break;
+      if (collected.length >= targetCount || rows.length < batchSize) break;
+    }
+    if (!req.preferTaskEvents && collected.length >= targetCount) {
+      const matchesBody = (body: string) => relaxed ? matchesRelaxedQueryTokens(body, relaxed.tokens, relaxed.minHits) : matchesExactQueryTerms(body, req.query);
+      appendSupplementalUserEventsFts({ store, req, auth, clauses, baseParams, scope, sens, allowPlaybooks, workHint, hintComp, collected, matchesBody });
     }
     return collected;
   } catch {
